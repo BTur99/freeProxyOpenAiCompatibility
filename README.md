@@ -38,6 +38,8 @@
 - Health/readiness и админ-статистика без утечки ключей.
 - Браузерная авторизация: `freeproxy-auth login deepseek|qwen|glm` сама
   забирает токены из localStorage/cookies в `secrets/tokens.json`.
+- `freeproxy-setup` подключает OpenCode, Codex и Continue (и печатает шаги для
+  Cline/Roo/Cursor), не записывая API-ключи в конфиги.
 - JSON-логи с `X-Request-ID`, без логирования промптов и секретов.
 - Docker/Compose, smoke-скрипты, pytest-тесты, ruff.
 - Готовый конфиг OpenCode V2 в `examples/opencode.jsonc`.
@@ -162,6 +164,10 @@ opencode
 
 Затем `/models` → `FreeProxyAPI` → `auto` или `coding`. Подробная инструкция:
 [docs/opencode.md](docs/opencode.md).
+
+Другие агенты (Codex, Continue, Cline, Roo, Cursor) настраиваются командой
+`uv run freeproxy-setup --agent <name>`; матрица поддержки и ограничения —
+[docs/agents.md](docs/agents.md).
 
 ## Модели и alias'ы
 
@@ -531,6 +537,7 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
 
 - [docs/auth.md](docs/auth.md) — вход в браузере, захват трёх токенов и экспорт.
 - [docs/opencode.md](docs/opencode.md) — подключение к OpenCode V2.
+- [docs/agents.md](docs/agents.md) — `freeproxy-setup` для Codex, Continue и других агентов.
 - [docs/providers.md](docs/providers.md) — запуск и настройка трёх upstream'ов.
 - [docs/rate-limiting.md](docs/rate-limiting.md) — лимиты, заголовки, тюнинг.
 - [docs/api.md](docs/api.md) — endpoints, ошибки, примеры.
