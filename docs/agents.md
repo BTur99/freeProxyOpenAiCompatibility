@@ -15,15 +15,87 @@ uv run freeproxy-setup --agent all --yes
 
 ## Матрица поддержки
 
-| Агент | Уровень | Что делает `freeproxy-setup` |
-| --- | --- | --- |
-| OpenCode | `auto` | Пишет `$XDG_CONFIG_HOME/opencode/opencode.jsonc` (fallback `~/.config/opencode/opencode.jsonc`) |
-| Codex CLI | `auto` | Пишет `~/.codex/config.toml`; в существующий файл добавляет только отсутствующие таблицы провайдера/профиля |
-| Continue | `auto` | Пишет `~/.continue/config.yaml` |
-| Cline | `manual` | Печатает точные значения и шаги; хранилище Cline не трогает |
-| Roo Code | `manual` | Печатает значения и шаги; хранилище Roo не трогает |
-| Cursor | `manual` | Печатает Base URL, env-переменную и модель |
-| Claude Code | `incompatible` | Объясняет, что нужен Anthropic Messages API и мост (LiteLLM / claude-code-router) |
+Проверка указана на 2026-11-28. `auto` — CLI пишет конфиг, `manual` — печатает
+значения для GUI, `incompatible` — объясняет мост и ничего не пишет.
+
+| Агент | Режим | Проверка | Гайд |
+| --- | --- | --- | --- |
+| OpenCode | `auto` | 2.3.2: чат, streaming, alias'ы | [opencode.md](agents/opencode.md) |
+| Codex CLI | `auto` (≤ 0.80.x) | 0.80.0: `exec`; 0.172.0 несовместим | [codex.md](agents/codex.md) |
+| Continue | `auto` | CLI 1.5.47: headless-проверка (`continue-ok`) | [continue.md](agents/continue.md) |
+| Cline | `manual` | проверено вручную в UI, 2026-11-28 | [cline.md](agents/cline.md) |
+| Roo Code | `manual` | проверено вручную в UI, 2026-11-28 | [roo.md](agents/roo.md) |
+| Cursor | `incompatible` | 3.32.10: нет Override Base URL; CLI использует свой API | [cursor.md](agents/cursor.md) |
+| Claude Code | `incompatible` | нужен мост; не проверен | [claude.md](agents/claude.md) |
+
+## Гайды по агентам
+
+- [OpenCode](agents/opencode.md) — проверено вживую; `opencode.jsonc`.
+- [Codex CLI](agents/codex.md) — проверено на 0.80.0; версии 0.84+ и мосты.
+- [Continue](agents/continue.md) — проверено через Continue CLI (`continue-ok`).
+- [Cline](agents/cline.md) — проверено вручную в UI.
+- [Roo Code](agents/roo.md) — проверено вручную в UI.
+- [Cursor](agents/cursor.md) — несовместим в 3.32.10 (нет base URL override;
+  CLI использует собственный API).
+- [Claude Code](agents/claude.md) — несовместим без моста.
+
+## CLI
+
+```bash
+uv run freeproxy-setup --list
+uv run freeproxy-setup --agent opencode --dry-run
+uv run freeproxy-setup --agent codex
+uv run freeproxy-setup --agent continue --print
+uv run freeproxy-setup --agent opencode --path /tmp/opencode.jsonc --force
+uv run freeproxy-setup --agent all --yes
+```
+
+| Флаг | Действие |
+| --- | --- |
+| `--agent <name>` | агент; можно повторять, `all` — все |
+| `--list` | список агентов и уровня поддержки |
+| `--base-url <url>` | адрес шлюза (по умолчанию `http://127.0.0.1:8080/v1`) |
+| `--api-key-env <name>` | имя env-переменной (по умолчанию `FREEPROXY_API_KEY`) |
+| `--path <file>` | путь для одного файлового агента (`opencode`, `codex`, `continue`) |
+| `--dry-run` | показать действие, ничего не писать |
+| `--print` | напечатать конфиг в stdout |
+| `--force` | backup и замена существующего конфига |
+| `--yes` | без интерактивного подтверждения |
+| `--no-verify` | не проверять `/v1/models` и `/health` |
+
+`--path` работает только с одним `--agent` и только для файловых агентов;
+для `manual`/`incompatible` он даёт ошибку аргументов. Подробности о backup,
+слиянии и кодах выхода — в разделе «Поведение».
+
+## Codex CLI и версии
+
+Сгенерированный конфиг использует `wire_api = "chat"`. Он работает с Codex
+CLI до 0.80.x включительно: конфиг проверен вживую на 0.80.0 (вызов
+инструментов пока не проверялся). В 0.81–0.83 chat wire API считается
+устаревшим, а с 0.84 удалён — Codex перешёл на Responses API. Поэтому
+`freeproxy-setup` после генерации/слияния конфига (включая `--dry-run` и
+`--print`) ищет установленный `codex`, запускает `codex --version` с таймаутом
+~2 с и печатает предупреждение в выводе CLI:
+
+- `<= 0.80.x` — предупреждения нет;
+- `0.81–0.83` — предупреждение об устаревании;
+- `>= 0.84` — предупреждение, что конфиг не заработает с этой версией.
+
+CLI не отказывается писать конфиг и не меняет код выхода (остаётся `0`):
+конфиг можно сохранить для закреплённой версии. Для новых Codex используйте
+закреплённый запуск:
+
+```bash
+npx -y @openai/codex@0.80.0
+```
+
+или мост Responses → Chat (cliproxy-rs, codex-proxy, LiteLLM). Если `codex`
+не установлен или версию не удалось разобрать, проверка молчит.
+
+Проверка смотрит только на `codex`, найденный в `PATH`: если вы запускаете
+закреплённую старую версию через `npx`, а в `PATH` стоит более новый `codex`,
+предупреждение может появиться, хотя запуск через `npx` корректен — считайте
+его консервативным.
 
 ## Поведение
 
@@ -75,7 +147,12 @@ uv run freeproxy-setup --agent all --yes
 
 - В конфиги попадают только **имена** переменных (`env`, `env_key`,
   `${{ secrets.… }}`), не значения ключей.
-- Значение ключа не печатается и не логируется.
+- Значение ключа не печатается и не логируется. В документации, примерах и
+  скриншотах указывайте только имя `FREEPROXY_API_KEY`, а не клиентский ключ
+  из `FP_API_KEYS`.
+- OpenCode и Continue не перезаписываются без `--force`; Codex сливается по
+  таблицам. Backup `<path>.bak-YYYYmmdd-HHMMSS` создаётся только при реальной
+  перезаписи и может содержать прежний конфиг — храните его локально.
 - CLI не читает `.env`, `secrets/`, `config/providers.local.json` и не
   обращается к внутреннему storage Cline/Roo/Cursor.
 - Запускайте шлюз на loopback; `freeproxy-setup` не открывает его в интернет.

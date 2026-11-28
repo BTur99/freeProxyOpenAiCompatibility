@@ -167,7 +167,15 @@ opencode
 
 Другие агенты (Codex, Continue, Cline, Roo, Cursor) настраиваются командой
 `uv run freeproxy-setup --agent <name>`; матрица поддержки и ограничения —
-[docs/agents.md](docs/agents.md).
+[docs/agents.md](docs/agents.md). Для Codex CLI актуальна версия ≤ 0.80.x
+(проверено на 0.80.0): в 0.84+ удалён `wire_api = "chat"`, поэтому нужен
+`npx -y @openai/codex@0.80.0` или мост Responses → Chat; CLI предупредит об
+этом после генерации конфига.
+
+Гайды по агентам: [OpenCode](docs/agents/opencode.md),
+[Codex](docs/agents/codex.md), [Continue](docs/agents/continue.md),
+[Cline](docs/agents/cline.md), [Roo Code](docs/agents/roo.md),
+[Cursor](docs/agents/cursor.md), [Claude Code](docs/agents/claude.md).
 
 ## Модели и alias'ы
 
