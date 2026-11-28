@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,11 @@ import httpx
 import pytest
 
 from freeproxy.setup import cli
+from freeproxy.setup.agents.codex import (
+    codex_version_warning,
+    detect_codex_version,
+    parse_codex_version,
+)
 from freeproxy.setup.verify import VerifyResult, verify_gateway
 
 AGENT_NAMES = ["opencode", "codex", "continue", "cline", "roo", "cursor", "claude"]
@@ -22,6 +28,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("HOME", str(home_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home_path / ".config"))
     monkeypatch.delenv("FREEPROXY_API_KEY", raising=False)
+    monkeypatch.setattr("freeproxy.setup.agents.codex.detect_codex_version", lambda **kwargs: None)
     return home_path
 
 
@@ -627,3 +634,163 @@ def test_existing_secret_value_is_never_echoed(
     assert secret not in output.err
     assert "extra keys: api_key" in output.out
     assert _parse_toml(target)["profiles"]["freeproxy"]["model"] == "coding"
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ("codex-cli 0.80.0\n", (0, 80, 0)),
+        ("codex-cli 0.172.0", (0, 172, 0)),
+        ("warning\ncodex-cli 0.83.2\n", (0, 83, 2)),
+        ("codex-cli 1.2.3 extra", (1, 2, 3)),
+        ("something else", None),
+        ("codex-cli 0.80", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_parse_codex_version(output, expected):
+    assert parse_codex_version(output) == expected
+
+
+@pytest.mark.parametrize(
+    ("version", "fragment"),
+    [
+        ((0, 80, 0), None),
+        ((0, 80, 9), None),
+        ((0, 81, 0), "deprecates wire_api"),
+        ((0, 83, 2), "deprecates wire_api"),
+        ((0, 84, 0), "removed wire_api"),
+        ((0, 172, 0), "removed wire_api"),
+        ((1, 0, 0), "removed wire_api"),
+        (None, None),
+    ],
+)
+def test_codex_version_warning_classification(version, fragment):
+    warning = codex_version_warning(version)
+    if fragment is None:
+        assert warning is None
+    else:
+        assert warning is not None
+        assert fragment in warning
+        assert "npx -y @openai/codex@0.80.0" in warning
+
+
+_CODEX_MODULE = "freeproxy.setup.agents.codex"
+
+
+def _fake_which(executable: str | None):
+    return lambda *args, **kwargs: executable
+
+
+def _decode_error() -> UnicodeDecodeError:
+    return UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+
+def _timeout_error() -> subprocess.TimeoutExpired:
+    return subprocess.TimeoutExpired(cmd="codex", timeout=2)
+
+
+def test_detect_codex_version_none_without_binary(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(f"{_CODEX_MODULE}.shutil.which", _fake_which(None))
+    monkeypatch.setattr(
+        f"{_CODEX_MODULE}.subprocess.run",
+        lambda *args, **kwargs: pytest.fail("subprocess.run must not be called"),
+    )
+    assert detect_codex_version() is None
+
+
+def test_detect_codex_version_none_on_nonzero_exit(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(f"{_CODEX_MODULE}.shutil.which", _fake_which("/usr/bin/codex"))
+    monkeypatch.setattr(
+        f"{_CODEX_MODULE}.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=2, stdout="codex-cli 0.80.0\n", stderr=""
+        ),
+    )
+    assert detect_codex_version() is None
+
+
+@pytest.mark.parametrize(
+    "error_factory",
+    [_timeout_error, lambda: OSError("probe failed"), _decode_error],
+    ids=["timeout", "oserror", "unicode-decode"],
+)
+def test_detect_codex_version_none_when_probe_raises(
+    monkeypatch: pytest.MonkeyPatch, error_factory
+):
+    monkeypatch.setattr(f"{_CODEX_MODULE}.shutil.which", _fake_which("/usr/bin/codex"))
+
+    def fake_run(*args, **kwargs):
+        raise error_factory()
+
+    monkeypatch.setattr(f"{_CODEX_MODULE}.subprocess.run", fake_run)
+    assert detect_codex_version() is None
+
+
+def test_detect_codex_version_none_when_runner_raises(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(f"{_CODEX_MODULE}.shutil.which", _fake_which("/usr/bin/codex"))
+
+    def runner(executable: str) -> str | None:
+        raise _decode_error()
+
+    assert detect_codex_version(runner=runner) is None
+
+
+@pytest.mark.parametrize(
+    ("stdout", "expected"),
+    [
+        ("codex-cli 0.80.0\n", (0, 80, 0)),
+        ("codex-cli 0.172.0\n", (0, 172, 0)),
+    ],
+)
+def test_detect_codex_version_parses_cli_output(
+    monkeypatch: pytest.MonkeyPatch, stdout: str, expected: tuple[int, int, int]
+):
+    monkeypatch.setattr(f"{_CODEX_MODULE}.shutil.which", _fake_which("/usr/bin/codex"))
+    calls: list[tuple[list[str], dict]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(f"{_CODEX_MODULE}.subprocess.run", fake_run)
+    assert detect_codex_version() == expected
+    assert calls[0][0] == ["/usr/bin/codex", "--version"]
+    assert calls[0][1]["timeout"] == 2
+    assert calls[0][1]["text"] is True
+
+
+def test_codex_cli_warns_for_removed_chat_wire_api(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    monkeypatch.setattr(
+        "freeproxy.setup.agents.codex.detect_codex_version", lambda **kwargs: (0, 172, 0)
+    )
+    target = tmp_path / "config.toml"
+    assert cli.main(["--agent", "codex", "--path", str(target), "--no-verify"]) == 0
+    out = capsys.readouterr().out
+    assert "warning: Codex CLI 0.172.0 removed wire_api" in out
+    assert "Responses->Chat bridge" in out
+    assert target.exists()
+
+
+def test_codex_cli_silent_for_verified_version(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    monkeypatch.setattr(
+        "freeproxy.setup.agents.codex.detect_codex_version", lambda **kwargs: (0, 80, 0)
+    )
+    target = tmp_path / "config.toml"
+    assert cli.main(["--agent", "codex", "--path", str(target), "--no-verify"]) == 0
+    assert "warning:" not in capsys.readouterr().out
+
+
+def test_codex_generated_config_has_version_header(tmp_path: Path, home: Path):
+    target = tmp_path / "config.toml"
+    assert cli.main(["--agent", "codex", "--path", str(target), "--no-verify"]) == 0
+    text = target.read_text(encoding="utf-8")
+    assert "Requires Codex CLI with chat/completions support" in text
+    assert "verified with 0.80.0" in text
+    assert "Codex >= 0.84" in text
+    assert "Responses->Chat bridge" in text

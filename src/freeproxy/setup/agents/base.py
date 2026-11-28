@@ -28,6 +28,7 @@ class ApplyResult:
     backup: Path | None = None
     content: str | None = None
     next_steps: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
     error: str | None = None
     message: str | None = None
 

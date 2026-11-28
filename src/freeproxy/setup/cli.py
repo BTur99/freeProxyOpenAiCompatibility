@@ -115,6 +115,8 @@ def _print_result(agent: AgentSpec, result: ApplyResult) -> None:
         print(f"  error: {result.error}")
     if result.message:
         print(f"  note: {result.message}")
+    for warning in result.warnings:
+        print(f"  warning: {warning}")
     if result.content:
         print()
         print(result.content)
