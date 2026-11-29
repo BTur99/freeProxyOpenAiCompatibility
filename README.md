@@ -103,6 +103,10 @@ Verification вручную, отправьте тестовое сообщен�
 uv run freeproxy-auth status
 ```
 
+Удалить сохранённые креденшелы можно командой
+`uv run freeproxy-auth clear --provider <glm|qwen|deepseek|giga|all>` (см.
+[docs/auth.md](docs/auth.md#7-отзыв-доступа-и-очистка)).
+
 ### 4. Настройте и запустите прокси
 
 ```bash

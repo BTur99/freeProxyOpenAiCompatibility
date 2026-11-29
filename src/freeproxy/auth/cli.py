@@ -6,6 +6,17 @@ import sys
 from datetime import UTC, datetime
 
 from .capture import AuthCaptureError, capture
+from .cleanup import (
+    ALL_PROVIDERS,
+    PROVIDERS,
+    CleanupError,
+    execute,
+    has_changes,
+    is_confirmed,
+    plan,
+    render_outcome,
+    render_plan,
+)
 from .exporters import export_all
 from .paths import AuthPaths
 from .store import AuthStoreError, TokenStore
@@ -20,6 +31,10 @@ def _paths(args: argparse.Namespace) -> AuthPaths:
         browser_channel=args.browser,
         timeout_seconds=args.timeout,
     )
+
+
+def _read_line() -> str:
+    return input("> ")
 
 
 def _print_status(store: TokenStore) -> None:
@@ -140,6 +155,31 @@ def _build_parser() -> argparse.ArgumentParser:
     export.add_argument(
         "provider", nargs="?", choices=("deepseek", "qwen", "glm", "all"), default="all"
     )
+
+    clear = sub.add_parser(
+        "clear",
+        help="Remove stored credentials for a provider (tokens, browser profile, exports, env)",
+    )
+    clear.add_argument("--provider", required=True, choices=(*PROVIDERS, ALL_PROVIDERS))
+    clear.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show what would be removed without changing anything",
+    )
+    clear.add_argument(
+        "--yes",
+        action="store_true",
+        help="Do not ask for interactive confirmation",
+    )
+    clear.add_argument(
+        "--include-ca",
+        action="store_true",
+        help="Also delete the file referenced by GIGA_CA_BUNDLE",
+    )
+    clear.add_argument(
+        "--env-file",
+        help="Path to the .env file to clean (default: .env in the current directory)",
+    )
     return parser
 
 
@@ -167,6 +207,39 @@ async def _run(args: argparse.Namespace) -> int:
             for file in files:
                 print(f"  {file}")
         return 0
+
+    if args.command == "clear":
+        try:
+            cleanup_plan = plan(
+                paths=paths,
+                provider=args.provider,
+                env_file=args.env_file,
+                include_ca=args.include_ca,
+                dry_run=args.dry_run,
+            )
+        except CleanupError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        print(render_plan(cleanup_plan))
+        if cleanup_plan.dry_run:
+            print(render_outcome(execute(cleanup_plan)))
+            return 0
+        if not has_changes(cleanup_plan):
+            print("Nothing to remove.")
+            return 0
+        if not args.yes:
+            phrase = cleanup_plan.confirmation_phrase
+            print(f"\nType '{phrase}' to remove these credentials, or anything else to abort:")
+            try:
+                answer = await asyncio.to_thread(_read_line)
+            except (EOFError, OSError):
+                answer = ""
+            if not is_confirmed(answer, cleanup_plan):
+                print("Aborted: no changes made.")
+                return 0
+        outcome = execute(cleanup_plan)
+        print(render_outcome(outcome))
+        return 1 if outcome.errors else 0
 
     if args.command == "login":
         providers = ("deepseek", "qwen", "glm") if args.provider == "all" else (args.provider,)
@@ -199,7 +272,7 @@ def main(argv: list[str] | None = None) -> None:
     except KeyboardInterrupt:
         print("\nCancelled.")
         raise SystemExit(130) from None
-    except (AuthCaptureError, AuthStoreError) as exc:
+    except (AuthCaptureError, AuthStoreError, CleanupError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         raise SystemExit(1) from None
 

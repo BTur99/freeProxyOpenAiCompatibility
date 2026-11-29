@@ -1,0 +1,449 @@
+"""Safe, explicit removal of stored upstream credentials.
+
+The cleanup flow is split in two steps so it stays testable:
+
+* :func:`plan` inspects the filesystem and returns a :class:`CleanupPlan`
+  without changing anything.
+* :func:`execute` applies the plan (or only reports what it would do when the
+  plan is a dry run).
+
+The module never reads token values into output: only paths, provider names and
+key names are printed. Backups of the token store and ``.env`` are written next
+to the originals with ``0600`` permissions before the atomic rewrite.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import tempfile
+import time
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .paths import AuthPaths
+from .store import AuthStoreError, TokenStore
+
+PROVIDERS: tuple[str, ...] = ("glm", "qwen", "deepseek", "giga")
+ALL_PROVIDERS = "all"
+STORE_PROVIDERS: tuple[str, ...] = ("glm", "qwen", "deepseek")
+GIGA_ENV_KEYS: tuple[str, ...] = (
+    "GIGA_AUTH_KEY",
+    "GIGA_CLIENT_ID",
+    "GIGA_CLIENT_SECRET",
+    "GIGA_CA_BUNDLE",
+)
+GIGA_ALL_ENV_KEYS: tuple[str, ...] = tuple(
+    key for base in GIGA_ENV_KEYS for key in (base, f"FP_{base}")
+)
+DEFAULT_ENV_FILE = Path(".env")
+
+_EXPORT_KEY_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
+
+
+class CleanupError(RuntimeError):
+    """Raised when a cleanup plan cannot be built."""
+
+
+@dataclass(frozen=True)
+class CleanupPlan:
+    """What a ``freeproxy-auth clear`` invocation wants to remove."""
+
+    provider: str
+    providers: tuple[str, ...]
+    store: Path
+    store_entries: tuple[str, ...]
+    profiles: tuple[Path, ...]
+    exports: tuple[Path, ...]
+    env_file: Path
+    env_keys: tuple[str, ...]
+    ca_bundle: Path | None
+    include_ca: bool
+    dry_run: bool
+    notes: tuple[str, ...] = ()
+
+    @property
+    def confirmation_phrase(self) -> str:
+        return "clear all" if self.provider == ALL_PROVIDERS else "yes"
+
+
+@dataclass
+class CleanupOutcome:
+    """Result of :func:`execute`; paths only, never secret values."""
+
+    dry_run: bool = False
+    removed: list[Path] = field(default_factory=list)
+    would_remove: list[Path] = field(default_factory=list)
+    missing: list[Path] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    backups: list[Path] = field(default_factory=list)
+    store_entries: tuple[str, ...] = ()
+    env_keys: tuple[str, ...] = ()
+    ca_removed: Path | None = None
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.removed)
+
+
+def _normalize_provider(provider: str) -> tuple[str, tuple[str, ...]]:
+    if provider == ALL_PROVIDERS:
+        return ALL_PROVIDERS, PROVIDERS
+    if provider not in PROVIDERS:
+        raise CleanupError(
+            f"unknown provider '{provider}'; choose one of: {', '.join((*PROVIDERS, ALL_PROVIDERS))}"
+        )
+    return provider, (provider,)
+
+
+def _parse_env_line(line: str) -> tuple[str, str] | None:
+    match = _EXPORT_KEY_LINE.match(line)
+    if not match:
+        return None
+    key = match.group(1)
+    value = line[match.end() :].strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        value = value[1:-1]
+    return key, value
+
+
+def _read_env_file(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return values
+    for line in text.splitlines():
+        parsed = _parse_env_line(line)
+        if parsed is not None:
+            values[parsed[0]] = parsed[1]
+    return values
+
+
+def _resolve_ca_bundle(
+    env_file: Path,
+    environment: Mapping[str, str],
+) -> Path | None:
+    file_values = _read_env_file(env_file)
+    raw = (
+        file_values.get("GIGA_CA_BUNDLE")
+        or file_values.get("FP_GIGA_CA_BUNDLE")
+        or environment.get("GIGA_CA_BUNDLE")
+        or environment.get("FP_GIGA_CA_BUNDLE")
+    )
+    if not raw:
+        return None
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        candidate = env_file.parent / candidate
+    return candidate
+
+
+def plan(
+    *,
+    paths: AuthPaths,
+    provider: str,
+    env_file: Path | str | None = None,
+    include_ca: bool = False,
+    dry_run: bool = False,
+    environment: Mapping[str, str] | None = None,
+) -> CleanupPlan:
+    """Build a cleanup plan without touching the filesystem."""
+    provider, selected = _normalize_provider(provider)
+    env_path = Path(env_file) if env_file is not None else DEFAULT_ENV_FILE
+    env_values = environment if environment is not None else os.environ
+
+    store_entries = tuple(item for item in selected if item in STORE_PROVIDERS)
+    profiles = tuple(paths.browser_profile(item) for item in selected if item in STORE_PROVIDERS)
+
+    exports: list[Path] = []
+    for item in selected:
+        if item in STORE_PROVIDERS:
+            exports.append(paths.export_dir_for(item))
+    if "glm" in selected:
+        # ``freeproxy-auth export`` writes GLM's ZAI_TOKEN here.
+        exports.append(paths.upstream_env_path)
+
+    wants_giga = "giga" in selected
+    env_keys = GIGA_ALL_ENV_KEYS if wants_giga else ()
+    notes: list[str] = []
+    if include_ca and not wants_giga:
+        notes.append("--include-ca only applies to --provider giga or all; ignored")
+
+    ca_bundle = _resolve_ca_bundle(env_path, env_values) if wants_giga and include_ca else None
+    if wants_giga:
+        notes.append(
+            "FP_GLM_TOKENS_DB is a separately harvested pool and is not removed by this command"
+        )
+    return CleanupPlan(
+        provider=provider,
+        providers=selected,
+        store=paths.store,
+        store_entries=store_entries,
+        profiles=profiles,
+        exports=tuple(exports),
+        env_file=env_path,
+        env_keys=env_keys,
+        ca_bundle=ca_bundle,
+        include_ca=include_ca and wants_giga,
+        dry_run=dry_run,
+        notes=tuple(notes),
+    )
+
+
+def _store_entries_present(cleanup_plan: CleanupPlan) -> tuple[str, ...]:
+    if not cleanup_plan.store_entries or not cleanup_plan.store.is_file():
+        return ()
+    try:
+        data = TokenStore(cleanup_plan.store).load()
+    except AuthStoreError:
+        return ()
+    providers = data.get("providers", {})
+    return tuple(item for item in cleanup_plan.store_entries if item in providers)
+
+
+def _env_keys_present(cleanup_plan: CleanupPlan) -> tuple[str, ...]:
+    if not cleanup_plan.env_keys or not cleanup_plan.env_file.is_file():
+        return ()
+    values = _read_env_file(cleanup_plan.env_file)
+    return tuple(key for key in cleanup_plan.env_keys if key in values)
+
+
+def has_changes(cleanup_plan: CleanupPlan) -> bool:
+    """Return True when the plan has at least one existing target."""
+    if _store_entries_present(cleanup_plan):
+        return True
+    if any(path.exists() for path in cleanup_plan.profiles):
+        return True
+    if any(path.exists() for path in cleanup_plan.exports):
+        return True
+    if _env_keys_present(cleanup_plan):
+        return True
+    bundle = cleanup_plan.ca_bundle
+    return bool(cleanup_plan.include_ca and bundle is not None and bundle.is_file())
+
+
+def is_confirmed(answer: str, cleanup_plan: CleanupPlan) -> bool:
+    return answer.strip().lower() == cleanup_plan.confirmation_phrase
+
+
+def render_plan(cleanup_plan: CleanupPlan) -> str:
+    mode = "dry-run" if cleanup_plan.dry_run else "clear"
+    lines = [f"Credential cleanup ({mode}) for: {', '.join(cleanup_plan.providers)}"]
+    if cleanup_plan.store_entries:
+        present = _store_entries_present(cleanup_plan)
+        shown = ", ".join(present) if present else "none (entries absent)"
+        lines.append(f"Token store {cleanup_plan.store}: remove {shown}")
+    for path in cleanup_plan.profiles:
+        lines.append(f"Browser profile {path}: {'exists' if path.exists() else 'not found'}")
+    for path in cleanup_plan.exports:
+        lines.append(f"Export {path}: {'exists' if path.exists() else 'not found'}")
+    if cleanup_plan.env_keys:
+        present = _env_keys_present(cleanup_plan)
+        shown = ", ".join(present) if present else "none"
+        lines.append(f"Env file {cleanup_plan.env_file}: remove {shown}")
+    if cleanup_plan.include_ca and cleanup_plan.ca_bundle is not None:
+        state = "exists" if cleanup_plan.ca_bundle.is_file() else "not found"
+        lines.append(f"CA bundle {cleanup_plan.ca_bundle}: {state}")
+    lines.extend(f"Note: {note}" for note in cleanup_plan.notes)
+    return "\n".join(lines)
+
+
+def _backup_path(path: Path) -> Path:
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    candidate = path.with_name(f"{path.name}.bak-{stamp}")
+    counter = 1
+    while candidate.exists():
+        candidate = path.with_name(f"{path.name}.bak-{stamp}-{counter}")
+        counter += 1
+    return candidate
+
+
+def _backup(path: Path) -> Path:
+    """Copy *path* to a ``0600`` sibling backup and return the backup path."""
+    data = path.read_bytes()
+    target = _backup_path(path)
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+    with suppress(OSError):
+        os.chmod(target, 0o600)
+    return target
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically replace *path* without changing its parent permissions."""
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(tmp_name)
+
+
+def _strip_env_keys(text: str, keys: Sequence[str]) -> tuple[str, tuple[str, ...]]:
+    wanted = set(keys)
+    kept: list[str] = []
+    removed: list[str] = []
+    for line in text.splitlines(keepends=True):
+        parsed = _parse_env_line(line)
+        if parsed is not None and parsed[0] in wanted:
+            removed.append(parsed[0])
+        else:
+            kept.append(line)
+    return "".join(kept), tuple(removed)
+
+
+def _remove_target(
+    path: Path, cleanup_plan: CleanupPlan, outcome: CleanupOutcome, label: str
+) -> None:
+    if not path.exists() and not path.is_symlink():
+        outcome.missing.append(path)
+        return
+    if cleanup_plan.dry_run:
+        outcome.would_remove.append(path)
+        return
+    try:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    except OSError as exc:
+        reason = exc.strerror or exc.__class__.__name__
+        outcome.warnings.append(f"{label} could not be removed (locked or busy): {path} ({reason})")
+        return
+    outcome.removed.append(path)
+
+
+def _execute_store(cleanup_plan: CleanupPlan, outcome: CleanupOutcome) -> None:
+    if not cleanup_plan.store_entries:
+        return
+    if not cleanup_plan.store.is_file():
+        outcome.missing.append(cleanup_plan.store)
+        return
+    store = TokenStore(cleanup_plan.store)
+    try:
+        data = store.load()
+    except AuthStoreError as exc:
+        outcome.errors.append(str(exc))
+        return
+    present = tuple(item for item in cleanup_plan.store_entries if item in data["providers"])
+    if not present:
+        outcome.missing.append(cleanup_plan.store)
+        return
+    if cleanup_plan.dry_run:
+        outcome.would_remove.append(cleanup_plan.store)
+        outcome.store_entries = present
+        return
+    try:
+        outcome.backups.append(_backup(cleanup_plan.store))
+        for item in present:
+            data["providers"].pop(item, None)
+        store.save(data)
+    except OSError as exc:
+        outcome.errors.append(f"cannot rewrite {cleanup_plan.store}: {exc.strerror or exc}")
+        return
+    outcome.removed.append(cleanup_plan.store)
+    outcome.store_entries = present
+
+
+def _execute_env(cleanup_plan: CleanupPlan, outcome: CleanupOutcome) -> None:
+    if not cleanup_plan.env_keys:
+        return
+    path = cleanup_plan.env_file
+    if not path.is_file():
+        outcome.missing.append(path)
+        return
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        outcome.errors.append(f"cannot read {path}: {exc}")
+        return
+    kept, removed = _strip_env_keys(text, cleanup_plan.env_keys)
+    if not removed:
+        outcome.missing.append(path)
+        return
+    if cleanup_plan.dry_run:
+        outcome.would_remove.append(path)
+        outcome.env_keys = removed
+        return
+    try:
+        outcome.backups.append(_backup(path))
+        _atomic_write_text(path, kept)
+    except OSError as exc:
+        outcome.errors.append(f"cannot rewrite {path}: {exc.strerror or exc}")
+        return
+    outcome.removed.append(path)
+    outcome.env_keys = removed
+
+
+def _execute_ca(cleanup_plan: CleanupPlan, outcome: CleanupOutcome) -> None:
+    if not cleanup_plan.include_ca or cleanup_plan.ca_bundle is None:
+        return
+    path = cleanup_plan.ca_bundle
+    if not path.exists():
+        outcome.missing.append(path)
+        return
+    if path.is_dir():
+        outcome.warnings.append(f"refusing to remove directory from GIGA_CA_BUNDLE: {path}")
+        return
+    sensitive = {cleanup_plan.store.resolve(), cleanup_plan.env_file.resolve()}
+    if path.resolve() in sensitive:
+        outcome.warnings.append(f"refusing to remove auth/env file via GIGA_CA_BUNDLE: {path}")
+        return
+    if cleanup_plan.dry_run:
+        outcome.would_remove.append(path)
+        return
+    try:
+        path.unlink()
+    except OSError as exc:
+        outcome.warnings.append(f"CA bundle could not be removed: {path} ({exc.strerror or exc})")
+        return
+    outcome.removed.append(path)
+    outcome.ca_removed = path
+
+
+def execute(cleanup_plan: CleanupPlan) -> CleanupOutcome:
+    """Apply *cleanup_plan* (or only describe it when it is a dry run)."""
+    outcome = CleanupOutcome(dry_run=cleanup_plan.dry_run)
+    _execute_store(cleanup_plan, outcome)
+    for path in cleanup_plan.profiles:
+        _remove_target(path, cleanup_plan, outcome, "browser profile")
+    for path in cleanup_plan.exports:
+        _remove_target(path, cleanup_plan, outcome, "export")
+    _execute_env(cleanup_plan, outcome)
+    _execute_ca(cleanup_plan, outcome)
+    return outcome
+
+
+def render_outcome(outcome: CleanupOutcome) -> str:
+    lines: list[str] = []
+    verb = "Would remove" if outcome.dry_run else "Removed"
+    for path in outcome.would_remove or outcome.removed:
+        lines.append(f"{verb}: {path}")
+    for path in outcome.missing:
+        lines.append(f"Not found (skipped): {path}")
+    for backup in outcome.backups:
+        lines.append(f"Backup (0600): {backup}")
+    if outcome.store_entries:
+        lines.append(f"Token store entries: {', '.join(outcome.store_entries)}")
+    if outcome.env_keys:
+        lines.append(f"Env keys: {', '.join(outcome.env_keys)}")
+    if outcome.ca_removed is not None:
+        lines.append(f"CA bundle removed: {outcome.ca_removed}")
+    for warning in outcome.warnings:
+        lines.append(f"WARNING: {warning}")
+    for error in outcome.errors:
+        lines.append(f"ERROR: {error}")
+    if not lines:
+        lines.append("Nothing to remove.")
+    return "\n".join(lines)

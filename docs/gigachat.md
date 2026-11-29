@@ -278,3 +278,54 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   `/admin/*`.
 - `GIGA_VERIFY_SSL=false` допустим только на локальной машине и только на время
   отладки.
+
+## 10. Отзыв доступа и очистка
+
+Когда ключ скомпрометирован или доступ больше не нужен, удаляйте его в два
+шага: сначала в кабинете, потом локально.
+
+1. **Отзовите или перегенерируйте ключ** в Sber Studio: карточка проекта →
+   GigaChat API → ключ авторизации. Старый `GIGA_AUTH_KEY` (или пара
+   `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`) после этого перестаёт работать, даже
+   если остался в файле.
+2. **Удалите локальные креденшелы** из `.env` (в текущем каталоге):
+
+   ```bash
+   uv run freeproxy-auth clear --provider giga
+   ```
+
+   Команда покажет план и попросит ввести `yes`. Она удаляет только строки
+   `GIGA_AUTH_KEY`, `GIGA_CLIENT_ID`, `GIGA_CLIENT_SECRET` и
+   `GIGA_CA_BUNDLE`; остальные переменные не трогает. Перед записью рядом
+   создаётся резервная копия `.env.bak-<время>` с правами `0600`.
+
+   Неинтерактивный вариант — `--yes`; предпросмотр без изменений —
+   `--dry-run`. Другой файл задаётся через `--env-file path/to/.env`.
+3. **Удалите CA bundle**, если он больше не нужен:
+
+   ```bash
+   uv run freeproxy-auth clear --provider giga --include-ca --yes
+   ```
+
+   Удаляется ровно файл, на который указывает `GIGA_CA_BUNDLE`. Общие
+   root/sub-сертификаты и каталог `secrets/certs/` остаются на месте.
+4. **Проверьте результат**:
+
+   ```bash
+   uv run freeproxy-auth status
+   uv run freeproxy-doctor
+   curl -s http://127.0.0.1:8080/health
+   ```
+
+   `status` не показывает GigaChat (он не использует token store), а health
+   после удаления ключа ожидаемо вернёт `503 provider_not_configured` до
+   настройки нового ключа или отключения провайдера в
+   `config/providers.json`.
+5. **Остальные провайдеры** очищаются так же:
+   `uv run freeproxy-auth clear --provider glm|qwen|deepseek`, а
+   `--provider all` удаляет токены, браузерные профили и экспорты всех трёх
+   браузерных провайдеров и `GIGA_*` из `.env`. GigaChat не хранится в token
+   store, поэтому `all` удаляет его только из `.env`.
+
+`FP_GLM_TOKENS_DB` (пул harvested device-токенов GLM) — отдельный файл, команда
+его не удаляет. Если он больше не нужен, удалите его вручную.
