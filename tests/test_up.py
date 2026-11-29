@@ -1,0 +1,926 @@
+from __future__ import annotations
+
+import os
+import socket
+import stat
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from freeproxy import up
+from freeproxy.doctor import ERROR, WARN, Finding
+from tests.test_doctor import TEST_CA_PEM
+
+KEY = "client-key-0123456789abcdef"
+ADMIN_KEY = "admin-key-0123456789abcdef"
+
+# Captured before the autouse fixture replaces the module attribute.
+_REAL_PORT_IS_FREE = up._port_is_free
+
+
+@pytest.fixture(autouse=True)
+def clean_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    for name in list(os.environ):
+        if name.startswith(("FP_", "GIGA_")):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    # Never write logs/PIDs into the real home directory.
+    monkeypatch.setattr(up, "state_dir", lambda: tmp_path / "state")
+    # Never bind a real socket: tests stub the pre-flight port probe.
+    monkeypatch.setattr(up, "_port_is_free", lambda host, port: True)
+    # Keep the doctor offline by default; individual tests override it.
+    monkeypatch.setattr(up, "run_checks", lambda **kwargs: [])
+    # Default to a non-interactive terminal for the CA prompt.
+    monkeypatch.setattr(up, "_is_interactive", lambda: False)
+
+
+@pytest.fixture
+def no_spawn(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*args: object, **kwargs: object) -> None:
+        raise AssertionError("unexpected process spawn")
+
+    monkeypatch.setattr(up.subprocess, "Popen", fail)
+
+
+def _write_env(root: Path, *, extra: str = "") -> Path:
+    path = root / ".env"
+    path.write_text(
+        f"FP_HOST=127.0.0.1\nFP_PORT=8080\nFP_API_KEYS={KEY}\nFP_ALLOW_ANONYMOUS=false\n" + extra,
+        encoding="utf-8",
+    )
+    return path
+
+
+def _serve(
+    monkeypatch: pytest.MonkeyPatch, handler: Callable[[httpx.Request], httpx.Response]
+) -> None:
+    monkeypatch.setattr(
+        up,
+        "_new_client",
+        lambda: httpx.Client(
+            transport=httpx.MockTransport(handler),
+            timeout=3.0,
+            follow_redirects=False,
+            trust_env=False,
+        ),
+    )
+
+
+def _handler(
+    *,
+    health: int | None = 200,
+    models: int = 200,
+    expected_key: str | None = KEY,
+) -> Callable[[httpx.Request], httpx.Response]:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            if health is None:
+                raise httpx.ConnectError("connection refused")
+            return httpx.Response(health, json={"status": "ok"})
+        if request.url.path == "/v1/models":
+            if expected_key is not None:
+                assert request.headers.get("Authorization") == f"Bearer {expected_key}"
+            else:
+                assert request.headers.get("Authorization", "").startswith("Bearer ")
+            return httpx.Response(models, json={"data": []})
+        return httpx.Response(404)
+
+    return handle
+
+
+def _fake_popen(monkeypatch: pytest.MonkeyPatch, calls: list[tuple[list[str], dict[str, object]]]):
+    class Process:
+        pid = 4242
+
+    def fake(args: list[str], **kwargs: object) -> Process:
+        calls.append((args, kwargs))
+        return Process()
+
+    monkeypatch.setattr(up.subprocess, "Popen", fake)
+
+
+class _RecordingProcess:
+    """Stand-in for a spawned gateway that records terminate/wait/kill."""
+
+    def __init__(self, *, pid: int = 4242, stubborn: bool = False) -> None:
+        self.pid = pid
+        self.terminated = False
+        self.killed = False
+        self.waits: list[float | None] = []
+        self._stubborn = stubborn
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.waits.append(timeout)
+        if self._stubborn and not self.killed:
+            raise subprocess.TimeoutExpired("gateway", timeout)
+        return 0
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+def _spawn_recording(
+    monkeypatch: pytest.MonkeyPatch,
+    process: _RecordingProcess,
+) -> list[tuple[list[str], dict[str, object]]]:
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake(args: list[str], **kwargs: object) -> _RecordingProcess:
+        calls.append((args, kwargs))
+        return process
+
+    monkeypatch.setattr(up.subprocess, "Popen", fake)
+    return calls
+
+
+# ---------------------------------------------------------------------------
+# Environment file
+
+
+def test_dry_run_without_env_changes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(up, "run_checks", lambda **kwargs: (_ for _ in ()).throw(AssertionError))
+    monkeypatch.setattr(
+        up, "launch_opencode", lambda **kwargs: (_ for _ in ()).throw(AssertionError)
+    )
+
+    code = up.main(["--dry-run"])
+
+    assert code == 0
+    assert not (tmp_path / ".env").exists()
+    output = capsys.readouterr().out
+    assert "FreeProxyAPI up (dry run)" in output
+    assert "No changes were made." in output
+
+
+def test_creates_env_with_private_mode_and_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _serve(monkeypatch, _handler(expected_key=None))
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    env_file = tmp_path / ".env"
+    assert env_file.is_file()
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    values = dict(
+        line.split("=", 1)
+        for line in env_file.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert len(values["FP_API_KEYS"]) >= 32
+    assert len(values["FP_ADMIN_API_KEY"]) >= 32
+    assert values["FP_API_KEYS"] != values["FP_ADMIN_API_KEY"]
+    assert values["FP_ALLOW_ANONYMOUS"] == "false"
+    output = capsys.readouterr().out
+    assert "client key stored in .env" in output
+
+
+def test_existing_env_is_not_rewritten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_spawn: None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path)
+    before = env_file.read_bytes()
+    _serve(monkeypatch, _handler())
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+
+
+def test_existing_env_permissions_are_tightened(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path)
+    os.chmod(env_file, 0o644)
+    _serve(monkeypatch, _handler())
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert "Tightened permissions" in capsys.readouterr().out
+
+
+def test_existing_env_permissions_untouched_in_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path)
+    os.chmod(env_file, 0o644)
+
+    code = up.main(["--dry-run"])
+
+    assert code == 0
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o644
+    assert "Tightened permissions" not in capsys.readouterr().out
+
+
+def test_force_env_backs_up_and_regenerates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_spawn: None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path)
+    before = env_file.read_text(encoding="utf-8")
+    _serve(monkeypatch, _handler(expected_key=None, models=401))  # gateway still holds the old key
+
+    # The regenerated key no longer matches this mock gateway, so expect a 401.
+    code = up.main(["--force-env", "--no-opencode"])
+
+    assert code == 1
+    backups = list(tmp_path.glob(".env.bak-*"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == before
+    assert f"FP_API_KEYS={KEY}" in backups[0].read_text(encoding="utf-8")
+    assert stat.S_IMODE(backups[0].stat().st_mode) == 0o600
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert f"FP_API_KEYS={KEY}" not in env_file.read_text(encoding="utf-8")
+
+
+def test_force_env_backup_failure_aborts_without_overwrite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path)
+    before = env_file.read_bytes()
+    original = up._write_private
+
+    def fail_backup(path: Path, text: str) -> None:
+        if ".bak-" in path.name:
+            raise OSError(28, "No space left on device")
+        original(path, text)
+
+    monkeypatch.setattr(up, "_write_private", fail_backup)
+
+    code = up.main(["--force-env", "--no-opencode"])
+
+    assert code == 1
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+    error = capsys.readouterr().err
+    assert "cannot back up" in error
+    assert "refusing to overwrite" in error
+
+
+def test_missing_env_example_uses_fallback_template(tmp_path: Path) -> None:
+    # A repo root without .env.example must fall back to the built-in template.
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+
+    plan = up.ensure_env(tmp_path)
+
+    assert plan.action == "create"
+    env_file = tmp_path / ".env"
+    content = env_file.read_text(encoding="utf-8")
+    assert "FreeProxyAPI gateway settings" in content
+    assert "FP_HOST=127.0.0.1" in content
+    assert "FP_ALLOW_ANONYMOUS=false" in content
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert plan.client_key
+    assert plan.client_key in content
+
+
+def test_secrets_never_appear_in_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _serve(monkeypatch, _handler(expected_key=None))
+
+    up.main(["--no-opencode"])
+
+    captured = capsys.readouterr()
+    text = captured.out + captured.err
+    content = (tmp_path / ".env").read_text(encoding="utf-8")
+    for line in content.splitlines():
+        if line.startswith(("FP_API_KEYS=", "FP_ADMIN_API_KEY=")):
+            value = line.split("=", 1)[1]
+            assert value
+            assert value not in text
+
+
+# ---------------------------------------------------------------------------
+# Doctor
+
+
+def test_doctor_error_aborts_without_force(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    monkeypatch.setattr(
+        up,
+        "run_checks",
+        lambda **kwargs: [Finding(ERROR, "providers", "Providers config is invalid.")],
+    )
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 1
+    assert "blocking ERROR" in capsys.readouterr().err
+
+
+def test_doctor_error_continues_with_force(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_spawn: None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler())
+    monkeypatch.setattr(
+        up,
+        "run_checks",
+        lambda **kwargs: [Finding(ERROR, "providers", "Providers config is invalid.")],
+    )
+
+    code = up.main(["--force", "--no-opencode"])
+
+    assert code == 0
+
+
+# ---------------------------------------------------------------------------
+# CA bundle
+
+
+def _giga_env(root: Path) -> Path:
+    return _write_env(root, extra="GIGA_CLIENT_ID=client-id\nGIGA_CLIENT_SECRET=client-secret\n")
+
+
+def test_ca_install_requires_yes_when_non_interactive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _giga_env(tmp_path)
+    calls: list[Path] = []
+    monkeypatch.setattr(up, "install_ca", lambda target, **kwargs: calls.append(target))
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 1
+    assert calls == []
+    assert "--yes" in capsys.readouterr().err
+
+
+def test_ca_install_runs_with_yes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_spawn: None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _giga_env(tmp_path)
+    _serve(monkeypatch, _handler())
+    calls: list[tuple[Path, dict[str, object]]] = []
+
+    def fake_install(target: Path, **kwargs: object) -> SimpleNamespace:
+        calls.append((target, kwargs))
+        return SimpleNamespace(bundle=tmp_path / "secrets" / "certs" / "giga-ca-bundle.pem")
+
+    monkeypatch.setattr(up, "install_ca", fake_install)
+
+    code = up.main(["--yes", "--no-opencode"])
+
+    assert code == 0
+    assert len(calls) == 1
+    assert calls[0][0] == tmp_path / "secrets" / "certs"
+    assert calls[0][1]["force"] is True
+
+
+def test_ca_install_records_bundle_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _giga_env(tmp_path)
+    _serve(monkeypatch, _handler())
+    bundle = tmp_path / "secrets" / "certs" / "giga-ca-bundle.pem"
+    bundle.parent.mkdir(parents=True)
+    bundle.write_text(TEST_CA_PEM, encoding="utf-8")
+    monkeypatch.setattr(up, "install_ca", lambda target, **kwargs: SimpleNamespace(bundle=bundle))
+
+    code = up.main(["--yes", "--no-opencode"])
+
+    assert code == 0
+    content = env_file.read_text(encoding="utf-8")
+    assert f"GIGA_CA_BUNDLE={bundle}\n" in content
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    output = capsys.readouterr().out
+    assert f"GIGA_CA_BUNDLE recorded in {env_file}" in output
+    assert KEY not in output
+
+
+def test_ca_install_replaces_unloadable_existing_bundle_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    existing = tmp_path / "custom-ca.pem"
+    existing.write_text("not a real bundle", encoding="utf-8")
+    env_file = _write_env(
+        tmp_path,
+        extra=(
+            "GIGA_CLIENT_ID=client-id\nGIGA_CLIENT_SECRET=client-secret\n"
+            f"GIGA_CA_BUNDLE={existing}\n"
+        ),
+    )
+    _serve(monkeypatch, _handler())
+    new_bundle = tmp_path / "secrets" / "certs" / "giga-ca-bundle.pem"
+    new_bundle.parent.mkdir(parents=True)
+    new_bundle.write_text(TEST_CA_PEM, encoding="utf-8")
+    monkeypatch.setattr(
+        up, "install_ca", lambda target, **kwargs: SimpleNamespace(bundle=new_bundle)
+    )
+
+    code = up.main(["--yes", "--no-opencode"])
+
+    assert code == 0
+    content = env_file.read_text(encoding="utf-8")
+    assert f"GIGA_CA_BUNDLE={new_bundle}\n" in content
+    assert str(existing) not in content
+    output = capsys.readouterr().out
+    assert f"GIGA_CA_BUNDLE recorded in {env_file}" in output
+    assert "preserved" not in output
+
+
+def test_ca_install_preserves_loadable_existing_bundle_path(tmp_path: Path) -> None:
+    existing = tmp_path / "custom-ca.pem"
+    existing.write_text(TEST_CA_PEM, encoding="utf-8")
+    env_file = _write_env(tmp_path, extra=f"GIGA_CA_BUNDLE={existing}\n")
+    before = env_file.read_bytes()
+
+    action = up._persist_ca_bundle(env_file, tmp_path / "new-bundle.pem")
+
+    assert action == "preserved"
+    assert env_file.read_bytes() == before
+
+
+def test_ca_install_reports_preserved_for_loadable_env_value(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    valid = tmp_path / "custom-ca.pem"
+    valid.write_text(TEST_CA_PEM, encoding="utf-8")
+    env_file = _write_env(
+        tmp_path,
+        extra=(
+            f"GIGA_CLIENT_ID=client-id\nGIGA_CLIENT_SECRET=client-secret\nGIGA_CA_BUNDLE={valid}\n"
+        ),
+    )
+    # Process env shadows .env for ca_needed(), so the install path runs while
+    # the .env value stays loadable and must be preserved.
+    monkeypatch.setenv("GIGA_CA_BUNDLE", str(tmp_path / "missing.pem"))
+    _serve(monkeypatch, _handler())
+    new_bundle = tmp_path / "secrets" / "certs" / "giga-ca-bundle.pem"
+    new_bundle.parent.mkdir(parents=True)
+    new_bundle.write_text(TEST_CA_PEM, encoding="utf-8")
+    monkeypatch.setattr(
+        up, "install_ca", lambda target, **kwargs: SimpleNamespace(bundle=new_bundle)
+    )
+
+    code = up.main(["--yes", "--no-opencode"])
+
+    assert code == 0
+    assert f"GIGA_CA_BUNDLE={valid}\n" in env_file.read_text(encoding="utf-8")
+    output = capsys.readouterr().out
+    assert "already points to a loadable bundle; preserved" in output
+    assert "GIGA_CA_BUNDLE recorded" not in output
+
+
+def test_ca_declined_reports_existing_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _giga_env(tmp_path)
+    _serve(monkeypatch, _handler())
+    monkeypatch.setattr(up, "_confirm_ca_install", lambda target: False)
+    monkeypatch.setattr(
+        up, "install_ca", lambda target, **kwargs: pytest.fail("CA install must not run")
+    )
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "CA bundle unchanged:" in output
+    assert "GIGA_CA_BUNDLE is not set" in output
+
+
+def test_valid_ca_bundle_skips_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_spawn: None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    bundle = tmp_path / "giga-ca.pem"
+    bundle.write_text(TEST_CA_PEM, encoding="utf-8")
+    env_file = _write_env(
+        tmp_path,
+        extra=(
+            f"GIGA_CLIENT_ID=client-id\nGIGA_CLIENT_SECRET=client-secret\nGIGA_CA_BUNDLE={bundle}\n"
+        ),
+    )
+    _serve(monkeypatch, _handler())
+    monkeypatch.setattr(
+        up, "install_ca", lambda target, **kwargs: pytest.fail("CA install must not run")
+    )
+    monkeypatch.setattr(up, "_confirm_ca_install", lambda target: pytest.fail("must not prompt"))
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    assert f"GIGA_CA_BUNDLE={bundle}\n" in env_file.read_text(encoding="utf-8")
+
+
+def test_verify_disabled_skips_ca_prompt_and_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_spawn: None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(
+        tmp_path,
+        extra=(
+            "GIGA_CLIENT_ID=client-id\nGIGA_CLIENT_SECRET=client-secret\nGIGA_VERIFY_SSL=false\n"
+        ),
+    )
+    _serve(monkeypatch, _handler())
+    monkeypatch.setattr(
+        up,
+        "run_checks",
+        lambda **kwargs: [
+            Finding(
+                WARN, "gigachat", "GigaChat TLS verification is disabled (GIGA_VERIFY_SSL=false)."
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        up, "install_ca", lambda target, **kwargs: pytest.fail("CA install must not run")
+    )
+    monkeypatch.setattr(up, "_confirm_ca_install", lambda target: pytest.fail("must not prompt"))
+
+    raw = up.merged_env(tmp_path)
+    assert up.ca_needed(raw) is False
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+
+
+def test_ca_prompt_eof_declines_without_hanging(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _giga_env(tmp_path)
+    _serve(monkeypatch, _handler())
+    monkeypatch.setattr(up, "_is_interactive", lambda: True)
+
+    def eof(prompt: str = "") -> str:
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", eof)
+    monkeypatch.setattr(
+        up, "install_ca", lambda target, **kwargs: pytest.fail("CA install must not run")
+    )
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    assert "declined" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("value", ["0", "false", "f", "no", "n", "off", "F", "N"])
+def test_ssl_verification_false_values(value: str) -> None:
+    assert up.ssl_verification_enabled({"GIGA_VERIFY_SSL": value}) is False
+
+
+@pytest.mark.parametrize("value", ["", "1", "true", "t", "yes", "y", "on"])
+def test_ssl_verification_true_values(value: str) -> None:
+    assert up.ssl_verification_enabled({"GIGA_VERIFY_SSL": value}) is True
+
+
+def test_check_port_only_probes_local_hosts() -> None:
+    assert up._check_port("127.0.0.1") is True
+    assert up._check_port("[::1]") is True
+    assert up._check_port("example.com") is False
+
+
+def test_port_is_free_detects_real_loopback_conflict(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Use the real probe, not the autouse stub, and bind a real loopback socket.
+    monkeypatch.setattr(up, "_port_is_free", _REAL_PORT_IS_FREE)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        assert up._port_is_free("127.0.0.1", port) is False
+    assert up._port_is_free("127.0.0.1", port) is True
+
+
+# ---------------------------------------------------------------------------
+# Gateway
+
+
+def test_healthy_gateway_is_reused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_spawn: None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler())
+    monkeypatch.setattr(up, "launch_opencode", lambda **kwargs: None)
+
+    code = up.main([])
+
+    assert code == 0
+
+
+def test_gateway_down_with_no_start_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler(health=None))
+
+    code = up.main(["--no-start", "--no-opencode"])
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert "not reachable" in error
+    assert "uv run freeproxy" in error
+
+
+def test_gateway_down_starts_and_verifies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler(health=None))
+    calls: list[tuple[list[str], dict[str, object]]] = []
+    _fake_popen(monkeypatch, calls)
+    monkeypatch.setattr(up, "_wait_for_health", lambda client, origin, timeout: True)
+    monkeypatch.setattr(up, "launch_opencode", lambda **kwargs: None)
+
+    code = up.main([])
+
+    assert code == 0
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args == [up.sys.executable, "-m", "freeproxy"]
+    assert kwargs["cwd"] == str(tmp_path)
+    assert kwargs["start_new_session"] is True
+    state = tmp_path / "state"
+    assert (state / "gateway.log").is_file()
+    assert (state / "gateway.pid").read_text(encoding="utf-8") == "4242\n"
+    output = capsys.readouterr().out
+    assert "GET /v1/models -> 200" in output
+    assert "log" in output
+
+
+def test_spawn_error_is_reported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler(health=None))
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise OSError(13, "Permission denied")
+
+    monkeypatch.setattr(up.subprocess, "Popen", refuse)
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 1
+    captured = capsys.readouterr()
+    error = captured.err
+    assert "cannot start the gateway" in error
+    assert "Permission denied" in error
+    assert "Traceback" not in captured.out + error
+
+
+def test_gateway_health_timeout_terminates_spawned_process(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler(health=None))
+    log = tmp_path / "state" / "gateway.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("[error] address already in use\n", encoding="utf-8")
+    process = _RecordingProcess()
+    _spawn_recording(monkeypatch, process)
+
+    code = up.main(["--no-opencode", "--timeout", "0.01"])
+
+    assert code == 1
+    assert process.terminated is True
+    assert process.killed is False
+    assert process.waits
+    assert not (tmp_path / "state" / "gateway.pid").exists()
+    captured = capsys.readouterr()
+    error = captured.err
+    assert "did not become healthy" in error
+    assert "address already in use" in error
+    assert "Traceback" not in captured.out + error
+
+
+def test_gateway_health_timeout_kills_stubborn_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler(health=None))
+    process = _RecordingProcess(stubborn=True)
+    _spawn_recording(monkeypatch, process)
+
+    code = up.main(["--no-opencode", "--timeout", "0.01"])
+
+    assert code == 1
+    assert process.terminated is True
+    assert process.killed is True
+    assert not (tmp_path / "state" / "gateway.pid").exists()
+
+
+def test_port_conflict_reports_clear_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler(health=None))
+    monkeypatch.setattr(up, "_port_is_free", lambda host, port: False)
+    monkeypatch.setattr(
+        up.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("must not spawn")
+    )
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 1
+    captured = capsys.readouterr()
+    error = captured.err
+    assert "already in use" in error
+    assert "--port" in error
+    assert "Traceback" not in captured.out + error
+    assert not (tmp_path / "state" / "gateway.pid").exists()
+
+
+def test_live_foreign_pid_file_blocks_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler(health=None))
+    state = tmp_path / "state"
+    state.mkdir()
+    pid_file = state / "gateway.pid"
+    pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    monkeypatch.setattr(
+        up.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("must not spawn")
+    )
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert "still running" in error
+    assert str(pid_file) in error
+    assert f"PID {os.getpid()}" in error
+    # The foreign PID file must not be overwritten.
+    assert pid_file.read_text(encoding="utf-8") == f"{os.getpid()}\n"
+
+
+def test_stale_pid_file_is_overwritten(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler(health=None))
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "gateway.pid").write_text("999999\n", encoding="utf-8")
+    monkeypatch.setattr(up, "_pid_alive", lambda pid: False)
+    calls: list[tuple[list[str], dict[str, object]]] = []
+    _fake_popen(monkeypatch, calls)
+    monkeypatch.setattr(up, "_wait_for_health", lambda client, origin, timeout: True)
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    assert len(calls) == 1
+    assert (state / "gateway.pid").read_text(encoding="utf-8") == "4242\n"
+
+
+def test_models_401_reports_key_mismatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler(models=401))
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert "401" in error
+    assert "restart freeproxy" in error
+
+
+# ---------------------------------------------------------------------------
+# OpenCode
+
+
+def test_no_opencode_does_not_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_spawn: None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler())
+    monkeypatch.setattr(
+        up, "launch_opencode", lambda **kwargs: (_ for _ in ()).throw(AssertionError)
+    )
+
+    assert up.main(["--no-opencode"]) == 0
+
+
+def test_opencode_is_launched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_spawn: None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler())
+    launched: list[dict[str, object]] = []
+    monkeypatch.setattr(up, "launch_opencode", lambda **kwargs: launched.append(kwargs))
+
+    code = up.main([])
+
+    assert code == 0
+    assert launched == [{"origin": "http://127.0.0.1:8080", "cwd": tmp_path}]
+
+
+# ---------------------------------------------------------------------------
+# Exit codes
+
+
+def test_usage_error_exits_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as info:
+        up.main(["--port", "0"])
+    assert info.value.code == 2
+
+
+def test_base_url_with_credentials_is_usage_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as info:
+        up.main(["--base-url", "http://user:pass@127.0.0.1:8080"])
+    assert info.value.code == 2

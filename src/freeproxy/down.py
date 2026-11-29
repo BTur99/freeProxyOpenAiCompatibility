@@ -1,0 +1,491 @@
+"""Stop the background gateway started by ``freeproxy-up``.
+
+Safety rules:
+
+- only a PID recorded in the state ``gateway.pid`` (or, with ``--force``, the
+  PID that listens on the configured port) is considered;
+- the process must look like a FreeProxyAPI gateway: its ``/proc/<pid>/cmdline``
+  must contain a ``freeproxy`` or ``uvicorn`` marker, otherwise it is never
+  signalled;
+- the PID file is removed only when it still records the PID that was stopped.
+
+``--dry-run`` prints the action without sending a signal. ``--json`` prints
+``{"running", "pid", "action", "stopped", "error"?}``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import sys
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import httpx
+from dotenv import dotenv_values
+
+from . import state
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8080
+TERM_TIMEOUT_SECONDS = 10.0
+KILL_TIMEOUT_SECONDS = 2.0
+POLL_INTERVAL_SECONDS = 0.1
+_NETWORK_TIMEOUT_SECONDS = 3.0
+_WILDCARD_HOSTS = {"0.0.0.0", "::", "*"}
+_MARKERS = ("freeproxy", "uvicorn")
+PROC_ROOT = Path("/proc")
+
+
+class DownError(Exception):
+    """A user-facing failure with an optional actionable hint."""
+
+    def __init__(self, message: str, hint: str | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.hint = hint
+
+
+@dataclass(frozen=True)
+class DownResult:
+    running: bool
+    pid: int | None
+    action: str
+    stopped: bool
+    error: str | None = None
+    detail: str = ""
+
+    def payload(self) -> dict[str, object]:
+        data: dict[str, object] = {
+            "running": self.running,
+            "pid": self.pid,
+            "action": self.action,
+            "stopped": self.stopped,
+        }
+        if self.error is not None:
+            data["error"] = self.error
+        return data
+
+
+def pid_path() -> Path:
+    """Default PID file; kept as a wrapper so tests can redirect it."""
+    return state.pid_path()
+
+
+# ---------------------------------------------------------------------------
+# Process inspection
+
+
+def _cmdline(pid: int, proc_root: Path | None = None) -> list[str] | None:
+    """Return ``argv`` for *pid* or ``None`` when ``/proc`` cannot be read."""
+    root = PROC_ROOT if proc_root is None else proc_root
+    try:
+        raw = (root / str(pid) / "cmdline").read_bytes()
+    except OSError:
+        return None
+    if not raw:
+        return []
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+
+
+def _looks_like_gateway(argv: Sequence[str]) -> bool:
+    for token in argv:
+        name = Path(token.replace("\\", "/")).name.lower()
+        if any(marker in name for marker in _MARKERS):
+            return True
+    return False
+
+
+def _is_gateway_process(pid: int) -> bool:
+    argv = _cmdline(pid)
+    return bool(argv) and _looks_like_gateway(argv)
+
+
+def _exited(pid: int) -> bool:
+    """True when *pid* is gone or is a zombie (already finished)."""
+    if not state.pid_alive(pid):
+        return True
+    try:
+        stat = (PROC_ROOT / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    close = stat.rfind(")")
+    fields = stat[close + 1 :].split()
+    return bool(fields) and fields[0] == "Z"
+
+
+def _send_signal(pid: int, sig: int) -> None:
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        raise DownError(
+            f"not permitted to signal PID {pid}.",
+            "Re-run as the user that owns the gateway process.",
+        ) from None
+    except OSError as exc:
+        raise DownError(
+            f"cannot signal PID {pid} ({exc.strerror or type(exc).__name__}).",
+            "Check the process state and try again.",
+        ) from None
+
+
+def _wait_for_exit(pid: int, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _exited(pid):
+            return True
+        time.sleep(POLL_INTERVAL_SECONDS)
+    return _exited(pid)
+
+
+def _stop(pid: int) -> tuple[bool, str]:
+    """SIGTERM, wait, then SIGKILL; return ``(stopped, signal used)``."""
+    _send_signal(pid, signal.SIGTERM)
+    if _wait_for_exit(pid, TERM_TIMEOUT_SECONDS):
+        return True, "SIGTERM"
+    _send_signal(pid, signal.SIGKILL)
+    if _wait_for_exit(pid, KILL_TIMEOUT_SECONDS):
+        return True, "SIGKILL"
+    return False, ""
+
+
+# ---------------------------------------------------------------------------
+# Port fallback
+
+
+def _dotenv(path: Path) -> dict[str, str]:
+    if not path.is_file():
+        return {}
+    try:
+        values = dotenv_values(path)
+    except (OSError, UnicodeError):
+        return {}
+    return {str(key): str(value) for key, value in values.items() if value is not None}
+
+
+def _configured_target() -> tuple[str, int]:
+    values: Mapping[str, str] = _dotenv(Path.cwd() / ".env")
+    merged = dict(values)
+    merged.update(os.environ)
+    host = (merged.get("FP_HOST") or "").strip() or DEFAULT_HOST
+    try:
+        port = int((merged.get("FP_PORT") or str(DEFAULT_PORT)).strip())
+    except ValueError:
+        port = DEFAULT_PORT
+    if not 1 <= port <= 65535:
+        port = DEFAULT_PORT
+    return host, port
+
+
+def _origin(host: str, port: int) -> str:
+    if host in _WILDCARD_HOSTS:
+        host = DEFAULT_HOST
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{port}"
+
+
+def _new_client() -> httpx.Client:
+    return httpx.Client(
+        timeout=_NETWORK_TIMEOUT_SECONDS,
+        follow_redirects=False,
+        trust_env=False,
+    )
+
+
+def _health_payload(origin: str) -> dict[str, object] | None:
+    client = _new_client()
+    try:
+        response = client.get(f"{origin}/health")
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, OSError, UnicodeError):
+        return None
+    finally:
+        client.close()
+    if not 200 <= response.status_code < 300:
+        return None
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _is_freeproxy_payload(payload: Mapping[str, object]) -> bool:
+    """Recognise the gateway's ``/health`` body without trusting other services."""
+    if payload.get("status") != "ok":
+        return False
+    service = str(payload.get("service") or "").lower()
+    if "freeproxy" in service:
+        return True
+    return "uptime_seconds" in payload and "providers" in payload
+
+
+def _listener_inodes(port: int, proc_root: Path | None = None) -> set[str]:
+    root = PROC_ROOT if proc_root is None else proc_root
+    inodes: set[str] = set()
+    for name in ("tcp", "tcp6"):
+        try:
+            lines = (root / "net" / name).read_text(encoding="utf-8").splitlines()[1:]
+        except (OSError, UnicodeError):
+            continue
+        for line in lines:
+            fields = line.split()
+            if len(fields) < 10:
+                continue
+            try:
+                local_port = int(fields[1].rsplit(":", 1)[1], 16)
+            except (IndexError, ValueError):
+                continue
+            if local_port != port or fields[3] != "0A":
+                continue
+            if fields[9] != "0":
+                inodes.add(fields[9])
+    return inodes
+
+
+def _listener_pid(port: int, proc_root: Path | None = None) -> int | None:
+    """Best-effort PID owning the listening socket for *port* (Linux only)."""
+    targets = {f"socket:[{inode}]" for inode in _listener_inodes(port, proc_root)}
+    if not targets:
+        return None
+    root = PROC_ROOT if proc_root is None else proc_root
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            fds = list((entry / "fd").iterdir())
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                link = os.readlink(fd)
+            except OSError:
+                continue
+            if link in targets:
+                return int(entry.name)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Commands
+
+
+def _render(result: DownResult) -> None:
+    pid_file = pid_path()
+    if result.action == "none":
+        print(f"Gateway is not running (no live PID file at {pid_file}).")
+        return
+    if result.action == "removed-stale":
+        print(f"Removed stale PID file {pid_file}; the gateway was not running.")
+        return
+    if result.action == "would-remove-stale":
+        print(f"Would remove stale PID file {pid_file}.")
+        return
+    if result.action == "would-stop":
+        print(
+            f"Would stop gateway PID {result.pid} "
+            f"(SIGTERM, then SIGKILL after {TERM_TIMEOUT_SECONDS:g}s)."
+        )
+        return
+    if result.action == "stop" and result.stopped:
+        print(f"Stopped gateway PID {result.pid} ({result.detail or 'signal'}).")
+        return
+    if result.action == "refused":
+        print(f"freeproxy-down: error: {result.error}", file=sys.stderr)
+        print(
+            "  hint: the PID file may be stale or point at another process; "
+            f"inspect {pid_file} and remove it if the gateway is not running.",
+            file=sys.stderr,
+        )
+        return
+    if result.action == "manual":
+        print(f"freeproxy-down: error: {result.error}", file=sys.stderr)
+        print("  hint: stop the listener manually, for example:", file=sys.stderr)
+        print(
+            "        ss -ltnp | grep <port>   # or: lsof -iTCP:<port> -sTCP:LISTEN",
+            file=sys.stderr,
+        )
+        return
+    print(f"freeproxy-down: error: {result.error}", file=sys.stderr)
+
+
+def _remove_stale(path: Path) -> str | None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"cannot remove stale PID file {path} ({exc.strerror or type(exc).__name__})."
+    return None
+
+
+def _stop_verified(pid: int, *, pid_file: Path | None) -> DownResult:
+    if not _is_gateway_process(pid):
+        return DownResult(
+            True,
+            pid,
+            "refused",
+            False,
+            f"PID {pid} is running but its command line does not look like a "
+            "FreeProxyAPI gateway (no freeproxy/uvicorn marker); refusing to signal it.",
+        )
+    try:
+        stopped, detail = _stop(pid)
+    except DownError as exc:
+        return DownResult(True, pid, "stop", False, exc.message)
+    if not stopped:
+        return DownResult(
+            True,
+            pid,
+            "stop",
+            False,
+            f"PID {pid} did not exit after SIGTERM and SIGKILL.",
+        )
+    if pid_file is not None:
+        state.remove_pid_file(pid_file, pid)
+    return DownResult(True, pid, "stop", True, detail=detail)
+
+
+def _force_fallback(*, dry_run: bool) -> DownResult:
+    host, port = _configured_target()
+    origin = _origin(host, port)
+    payload = _health_payload(origin)
+    if payload is None or not _is_freeproxy_payload(payload):
+        return DownResult(False, None, "none", False)
+    pid = _listener_pid(port)
+    if pid is None:
+        return DownResult(
+            False,
+            None,
+            "manual",
+            False,
+            f"a FreeProxyAPI gateway answers {origin}, but its listening PID "
+            "could not be determined.",
+        )
+    if dry_run:
+        if not _is_gateway_process(pid):
+            return DownResult(
+                True,
+                pid,
+                "refused",
+                False,
+                f"PID {pid} listens on port {port} but does not look like a "
+                "FreeProxyAPI gateway; refusing to signal it.",
+            )
+        return DownResult(True, pid, "would-stop", False)
+    return _stop_verified(pid, pid_file=None)
+
+
+def _run(args: argparse.Namespace) -> tuple[DownResult, int]:
+    path = pid_path()
+    pid = state.read_pid(path)
+
+    if pid is not None and not state.pid_alive(pid):
+        # Stale PID file: the process is gone.
+        if args.force:
+            fallback = _force_fallback(dry_run=args.dry_run)
+            if fallback.action != "none":
+                return fallback, _exit_code(fallback)
+        if args.dry_run:
+            return DownResult(False, pid, "would-remove-stale", False), 0
+        error = _remove_stale(path)
+        if error is not None:
+            return DownResult(False, pid, "error", False, error), 1
+        return DownResult(False, pid, "removed-stale", False), 0
+
+    if pid is None:
+        if path.exists():
+            if args.force:
+                fallback = _force_fallback(dry_run=args.dry_run)
+                if fallback.action != "none":
+                    return fallback, _exit_code(fallback)
+            if args.dry_run:
+                return DownResult(False, None, "would-remove-stale", False), 0
+            error = _remove_stale(path)
+            if error is not None:
+                return DownResult(False, None, "error", False, error), 1
+            return DownResult(False, None, "removed-stale", False), 0
+        if args.force:
+            fallback = _force_fallback(dry_run=args.dry_run)
+            return fallback, _exit_code(fallback)
+        return DownResult(False, None, "none", False), 0
+
+    if args.dry_run:
+        if not _is_gateway_process(pid):
+            return (
+                DownResult(
+                    True,
+                    pid,
+                    "refused",
+                    False,
+                    f"PID {pid} from {path} does not look like a FreeProxyAPI "
+                    "gateway; refusing to signal it.",
+                ),
+                1,
+            )
+        return DownResult(True, pid, "would-stop", False), 0
+
+    result = _stop_verified(pid, pid_file=path)
+    return result, _exit_code(result)
+
+
+def _exit_code(result: DownResult) -> int:
+    if result.action in {"none", "removed-stale", "would-stop", "would-remove-stale"}:
+        return 0
+    return 0 if result.stopped else 1
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="freeproxy-down",
+        description="Stop the background gateway started by freeproxy-up.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="show what would happen without sending a signal",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="print {running, pid, action, stopped, error?}",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="without a PID file, stop a gateway answering /health on the configured port",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    try:
+        result, code = _run(args)
+    except DownError as error:
+        print(f"freeproxy-down: error: {error.message}", file=sys.stderr)
+        if error.hint:
+            print(f"  hint: {error.hint}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("freeproxy-down: interrupted", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result.payload()))
+    else:
+        _render(result)
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

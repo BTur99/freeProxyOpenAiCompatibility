@@ -1,0 +1,976 @@
+"""One-shot UX command: prepare ``.env``, diagnose, start and connect.
+
+``freeproxy-up`` is the "just make it work" entry point. Every step is
+idempotent and safe to re-run:
+
+1. create ``.env`` (0600) with a generated client/admin key when it is missing;
+2. run the read-only doctor and stop on blocking ERROR findings;
+3. install the GigaChat CA bundle when credentials are set but the bundle is
+   missing or unloadable (never silently: ``--yes`` is required when the
+   terminal is non-interactive);
+4. reuse a healthy gateway or start one in the background with a log and PID
+   file, then verify ``/v1/models`` with the first client key;
+5. launch OpenCode through :mod:`freeproxy.opencode` unless told otherwise.
+
+The command never prints key values. Keys live only in ``.env`` (mode 0600)
+and the child environment. ``--dry-run`` changes nothing: no file writes, no
+CA download, no processes, no OpenCode launch.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import secrets
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+from collections import deque
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
+from dotenv import dotenv_values
+
+from . import opencode, state
+from .ca import CAError, resolve_install_dir
+from .ca import install as install_ca
+from .config import ConfigurationError, load_proxy_config
+from .doctor import ERROR, Finding, render, run_checks
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8080
+DEFAULT_TIMEOUT = 30.0
+POLL_INTERVAL_SECONDS = 1.0
+LOG_TAIL_LINES = 15
+STOP_TIMEOUT_SECONDS = 5.0
+_NETWORK_TIMEOUT_SECONDS = 3.0
+_WILDCARD_HOSTS = {"0.0.0.0", "::", "*"}
+_FALSE_VALUES = {"0", "false", "f", "no", "n", "off"}
+_LOCAL_HOSTS = _WILDCARD_HOSTS | {"localhost", "127.0.0.1", "::1"}
+
+FALLBACK_ENV = """\
+# FreeProxyAPI gateway settings (created by freeproxy-up).
+FP_HOST=127.0.0.1
+FP_PORT=8080
+FP_API_KEYS=
+FP_ALLOW_ANONYMOUS=false
+FP_ADMIN_API_KEY=
+"""
+
+
+class UpError(Exception):
+    """A user-facing failure with an actionable hint."""
+
+    def __init__(self, message: str, hint: str | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.hint = hint
+
+
+@dataclass(frozen=True)
+class EnvPlan:
+    path: Path
+    action: str
+    values: dict[str, str]
+    client_key: str
+
+
+@dataclass(frozen=True)
+class UpResult:
+    origin: str
+    log_path: Path | None
+    provider_count: int | None
+    opencode: str
+
+
+# ---------------------------------------------------------------------------
+# Arguments
+
+
+def _port_argument(value: str) -> int:
+    try:
+        port = int(value, 10)
+    except ValueError:
+        raise argparse.ArgumentTypeError("port must be an integer") from None
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be between 1 and 65535")
+    return port
+
+
+def _timeout_argument(value: str) -> float:
+    try:
+        timeout = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("timeout must be a number of seconds") from None
+    if timeout <= 0:
+        raise argparse.ArgumentTypeError("timeout must be greater than zero")
+    return timeout
+
+
+def normalise_origin(value: str) -> str:
+    """Validate a gateway origin (scheme://host[:port]) without credentials."""
+    text = value.strip()
+    parts = urlsplit(text)
+    if parts.scheme not in {"http", "https"} or not parts.netloc:
+        raise ValueError("base URL must be an absolute http(s) URL")
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise ValueError("base URL must not contain credentials (user:pass@host)")
+    if parts.query or parts.fragment:
+        raise ValueError("base URL must not contain a query or fragment")
+    if parts.path not in {"", "/"}:
+        raise ValueError("base URL must contain only a host and optional port, no path")
+    try:
+        _ = parts.port
+    except ValueError:
+        raise ValueError("base URL has an invalid port") from None
+    host = parts.hostname
+    if not host or any(ch.isspace() for ch in host):
+        raise ValueError("base URL must contain a valid host")
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _origin_argument(value: str) -> str:
+    try:
+        return normalise_origin(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+# ---------------------------------------------------------------------------
+# Environment file
+
+
+def _read_dotenv(path: Path) -> dict[str, str]:
+    if not path.is_file():
+        return {}
+    try:
+        values = dotenv_values(path)
+    except (OSError, UnicodeError):
+        return {}
+    return {str(key): str(value) for key, value in values.items() if value is not None}
+
+
+def merged_env(cwd: Path) -> dict[str, str]:
+    """Read ``.env`` from *cwd*; process environment wins (pydantic-settings)."""
+    values = _read_dotenv(cwd / ".env")
+    values.update(os.environ)
+    return values
+
+
+def _repo_root(start: Path) -> Path | None:
+    for candidate in (start, *start.parents):
+        if (candidate / "pyproject.toml").is_file():
+            return candidate
+    return None
+
+
+def _template_text(cwd: Path) -> str:
+    root = _repo_root(cwd)
+    if root is not None:
+        example = root / ".env.example"
+        try:
+            return example.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            pass
+    return FALLBACK_ENV
+
+
+def _set_values(text: str, updates: Mapping[str, str]) -> str:
+    remaining = dict(updates)
+    lines: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.split("=", 1)[0].strip()
+            if key in remaining:
+                lines.append(f"{key}={remaining.pop(key)}")
+                continue
+        lines.append(line)
+    for key, value in remaining.items():
+        lines.append(f"{key}={value}")
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
+def _backup_path(target: Path) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    candidate = target.with_name(f"{target.name}.bak-{stamp}")
+    counter = 1
+    while candidate.exists():
+        candidate = candidate.with_name(f"{candidate.name}-{counter}")
+        counter += 1
+    return candidate
+
+
+def _write_private(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_path, 0o600)
+        os.replace(temp_path, path)
+    except BaseException:
+        with suppress(OSError):
+            temp_path.unlink()
+        raise
+
+
+def _tighten_env_permissions(path: Path) -> bool:
+    """Restrict an existing ``.env`` to 0600; return True when it was loosened."""
+    try:
+        mode = os.stat(path).st_mode & 0o777
+    except OSError:
+        return False
+    if not mode & 0o077:
+        return False
+    try:
+        os.chmod(path, 0o600)
+    except OSError as exc:
+        raise UpError(
+            f"cannot restrict permissions on {path} ({exc.strerror or type(exc).__name__}).",
+            "Run `chmod 600 .env`; the file contains API keys.",
+        ) from None
+    return True
+
+
+def _first_key(values: Mapping[str, str], name: str) -> str:
+    for item in (values.get(name) or "").split(","):
+        key = item.strip()
+        if key:
+            return key
+    return ""
+
+
+def ensure_env(
+    cwd: Path,
+    *,
+    port: int | None = None,
+    force_env: bool = False,
+    dry_run: bool = False,
+) -> EnvPlan:
+    """Create or keep ``cwd/.env``; never overwrite without ``force_env``."""
+    path = cwd / ".env"
+    exists = path.is_file()
+
+    if exists and not force_env:
+        values = _read_dotenv(path)
+        if not dry_run and _tighten_env_permissions(path):
+            print(f"Tightened permissions on {path} to 0600 (the file holds API keys).")
+        return EnvPlan(
+            path=path,
+            action="existing",
+            values=values,
+            client_key=_first_key(values, "FP_API_KEYS"),
+        )
+
+    if exists:
+        try:
+            base_text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise UpError(
+                f"cannot read {path} ({type(exc).__name__}).",
+                "Fix or restore .env, or re-run with `--force-env` to regenerate it.",
+            ) from None
+        action = "overwrite"
+        previous = _read_dotenv(path)
+    else:
+        base_text = _template_text(cwd)
+        action = "create"
+        previous = {}
+
+    client_key = secrets.token_urlsafe(32)
+    admin_key = secrets.token_urlsafe(32)
+    host = (previous.get("FP_HOST") or "").strip() or DEFAULT_HOST
+    port_value = port if port is not None else int(previous.get("FP_PORT") or DEFAULT_PORT)
+    updates = {
+        "FP_HOST": host,
+        "FP_PORT": str(port_value),
+        "FP_API_KEYS": client_key,
+        "FP_ADMIN_API_KEY": admin_key,
+        "FP_ALLOW_ANONYMOUS": "false",
+    }
+    text = _set_values(base_text, updates)
+    values = _read_text_values(text)
+
+    if dry_run:
+        return EnvPlan(
+            path=path,
+            action=f"would-{action}",
+            values=values,
+            client_key=client_key,
+        )
+    if exists:
+        backup = _backup_path(path)
+        try:
+            # Same 0600 atomic writer as .env: the backup still contains keys.
+            _write_private(backup, base_text)
+        except OSError as exc:
+            raise UpError(
+                f"cannot back up {path} to {backup} "
+                f"({exc.strerror or type(exc).__name__}); refusing to overwrite it.",
+                "Check the directory permissions and free space, then re-run.",
+            ) from None
+    try:
+        _write_private(path, text)
+    except OSError as exc:
+        raise UpError(
+            f"cannot write {path} ({exc.strerror or type(exc).__name__}).",
+            "Check the directory permissions.",
+        ) from None
+    return EnvPlan(path=path, action=action, values=values, client_key=client_key)
+
+
+def _read_text_values(text: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        values[key.strip()] = value.strip()
+    return values
+
+
+# ---------------------------------------------------------------------------
+# Doctor / CA
+
+
+def _giga_credentials(raw: Mapping[str, str]) -> bool:
+    auth_key = (raw.get("GIGA_AUTH_KEY") or "").strip()
+    client_id = (raw.get("GIGA_CLIENT_ID") or "").strip()
+    client_secret = (raw.get("GIGA_CLIENT_SECRET") or "").strip()
+    return bool(auth_key) or bool(client_id and client_secret)
+
+
+def _bundle_loads(path: Path) -> bool:
+    """True when *path* is a file that ``ssl`` can load as a CA bundle."""
+    if not path.is_file():
+        return False
+    try:
+        ssl.create_default_context(cafile=str(path))
+    except (OSError, ssl.SSLError, ValueError):
+        return False
+    return True
+
+
+def _ca_bundle_ok(raw: Mapping[str, str]) -> bool:
+    value = (raw.get("GIGA_CA_BUNDLE") or "").strip()
+    return _bundle_loads(Path(value).expanduser()) if value else False
+
+
+def _ca_bundle_state(raw: Mapping[str, str]) -> str:
+    """Describe the configured bundle without printing any secret."""
+    value = (raw.get("GIGA_CA_BUNDLE") or "").strip()
+    if not value:
+        return "GIGA_CA_BUNDLE is not set"
+    path = Path(value).expanduser()
+    if _bundle_loads(path):
+        return f"GIGA_CA_BUNDLE points to a loadable bundle ({path})"
+    if path.is_file():
+        return f"GIGA_CA_BUNDLE points to a file that is not a loadable PEM bundle ({path})"
+    return f"GIGA_CA_BUNDLE points to a missing file ({path})"
+
+
+def ssl_verification_enabled(raw: Mapping[str, str]) -> bool:
+    """GigaChat TLS verification is on unless GIGA_VERIFY_SSL is false-ish."""
+    value = (raw.get("GIGA_VERIFY_SSL") or "").strip().lower()
+    return value not in _FALSE_VALUES if value else True
+
+
+def ca_needed(raw: Mapping[str, str]) -> bool:
+    return _giga_credentials(raw) and ssl_verification_enabled(raw) and not _ca_bundle_ok(raw)
+
+
+def _persist_ca_bundle(path: Path, bundle: Path) -> str:
+    """Record *bundle* as GIGA_CA_BUNDLE in *path* (atomic, 0600).
+
+    Returns ``"preserved"`` when the existing value already points to a
+    loadable bundle (the user chose it explicitly), otherwise ``"recorded"``
+    after replacing a missing or unloadable value.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise UpError(
+            f"cannot read {path} to record GIGA_CA_BUNDLE "
+            f"({exc.strerror if isinstance(exc, OSError) else 'encoding error'}).",
+            f"Add GIGA_CA_BUNDLE={bundle} to .env manually or fix its permissions.",
+        ) from None
+    current = (_read_text_values(text).get("GIGA_CA_BUNDLE") or "").strip()
+    if current and _bundle_loads(Path(current).expanduser()):
+        return "preserved"
+    updated = _set_values(text, {"GIGA_CA_BUNDLE": str(bundle)})
+    try:
+        _write_private(path, updated)
+    except OSError as exc:
+        raise UpError(
+            f"cannot record GIGA_CA_BUNDLE in {path} ({exc.strerror or type(exc).__name__}).",
+            f"Add GIGA_CA_BUNDLE={bundle} to .env manually or fix its permissions.",
+        ) from None
+    return "recorded"
+
+
+def _is_ca_finding(finding: Finding) -> bool:
+    return finding.check == "gigachat" and "GIGA_CA_BUNDLE" in finding.message
+
+
+def blocking_errors(findings: Sequence[Finding], *, ca_pending: bool) -> list[Finding]:
+    """ERROR findings that must stop the run.
+
+    A broken/missing CA bundle is deferred to the CA step when we are about to
+    install it; every other ERROR is blocking.
+    """
+    errors = [item for item in findings if item.level == ERROR]
+    if ca_pending:
+        errors = [item for item in errors if not _is_ca_finding(item)]
+    return errors
+
+
+def _is_interactive() -> bool:
+    return bool(getattr(sys.stdin, "isatty", lambda: False)())
+
+
+def _confirm_ca_install(target: Path) -> bool:
+    if not _is_interactive():
+        raise UpError(
+            "the GigaChat CA bundle is missing or unloadable and stdin is not a terminal.",
+            "Re-run with `--yes` to install it non-interactively, or install it with "
+            "`uv run freeproxy-ca install`.",
+        )
+    try:
+        answer = input(f"Install the GigaChat CA bundle into {target}? [y/N] ")
+    except EOFError:
+        return False
+    return answer.strip().lower() in {"y", "yes"}
+
+
+# ---------------------------------------------------------------------------
+# Gateway
+
+
+def _gateway_origin(host: str, port: int) -> str:
+    host = (host or DEFAULT_HOST).strip()
+    if host in _WILDCARD_HOSTS:
+        host = DEFAULT_HOST
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{port}"
+
+
+def _new_client() -> httpx.Client:
+    return httpx.Client(
+        timeout=_NETWORK_TIMEOUT_SECONDS,
+        follow_redirects=False,
+        trust_env=False,
+    )
+
+
+def _health_ok(client: httpx.Client, origin: str) -> bool:
+    try:
+        response = client.get(f"{origin}/health")
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, OSError, UnicodeError):
+        return False
+    return 200 <= response.status_code < 300
+
+
+def _wait_for_health(client: httpx.Client, origin: str, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        if _health_ok(client, origin):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(POLL_INTERVAL_SECONDS)
+
+
+def state_dir() -> Path:
+    """State directory for the PID/log files (see :mod:`freeproxy.state`).
+
+    Kept as a module-level wrapper so tests can redirect it without touching
+    the real home directory; :func:`log_path` and :func:`pid_path` resolve the
+    patched attribute.
+    """
+    return state.state_dir()
+
+
+def log_path() -> Path:
+    return state_dir() / state.LOG_FILENAME
+
+
+def pid_path() -> Path:
+    return state_dir() / state.PID_FILENAME
+
+
+def _pid_alive(pid: int) -> bool:
+    return state.pid_alive(pid)
+
+
+def _foreign_gateway_pid(pid_file: Path) -> int | None:
+    """Return a live PID recorded by another run, or None for a stale/absent file."""
+    pid = state.read_pid(pid_file)
+    return pid if pid is not None and _pid_alive(pid) else None
+
+
+def start_gateway(
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+    log_file: Path,
+    pid_file: Path,
+) -> subprocess.Popen[bytes]:
+    """Start ``python -m freeproxy`` detached, logging to *log_file*."""
+    existing = _foreign_gateway_pid(pid_file)
+    if existing is not None:
+        raise UpError(
+            f"PID {existing} from {pid_file} is still running, but no gateway "
+            "answered /health; refusing to overwrite its PID file.",
+            f"If PID {existing} is a stale gateway, stop it; if the PID file is "
+            f"wrong, remove {pid_file}. Then re-run.",
+        )
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with log_file.open("ab") as handle:
+            process = subprocess.Popen(
+                [sys.executable, "-m", "freeproxy"],
+                cwd=str(cwd),
+                env=dict(env),
+                stdout=handle,
+                stderr=handle,
+                start_new_session=True,
+            )
+    except OSError as exc:
+        raise UpError(
+            f"cannot start the gateway ({exc.strerror or type(exc).__name__}).",
+            "Check that the Python environment is intact and the log directory is writable.",
+        ) from None
+    try:
+        pid_file.parent.mkdir(parents=True, exist_ok=True)
+        pid_file.write_text(f"{process.pid}\n", encoding="utf-8")
+    except OSError as exc:
+        # Do not leak a process we could not track.
+        _stop_spawned(process, pid_file=None)
+        raise UpError(
+            f"cannot record the gateway PID in {pid_file} ({exc.strerror or type(exc).__name__}).",
+            "Check the state directory permissions.",
+        ) from None
+    return process
+
+
+def _stop_spawned(process: subprocess.Popen[bytes], pid_file: Path | None) -> None:
+    """Stop only a gateway process that this run started (SIGTERM, then SIGKILL)."""
+    pid = getattr(process, "pid", None)
+    with suppress(OSError):
+        process.terminate()
+    try:
+        process.wait(timeout=STOP_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        with suppress(OSError):
+            process.kill()
+        with suppress(subprocess.TimeoutExpired, OSError):
+            process.wait(timeout=STOP_TIMEOUT_SECONDS)
+    except OSError:
+        pass
+    if pid_file is None:
+        return
+    recorded = state.read_pid(pid_file)
+    if recorded is None or recorded == pid:
+        with suppress(OSError):
+            pid_file.unlink(missing_ok=True)
+
+
+def _port_is_free(host: str, port: int) -> bool:
+    """Return True when *host*:*port* can be bound locally."""
+    raw_host = host.strip().strip("[]")
+    if raw_host in _WILDCARD_HOSTS:
+        raw_host = ""
+    family = socket.AF_INET6 if ":" in raw_host else socket.AF_INET
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((raw_host, port))
+    except (OSError, OverflowError, ValueError, UnicodeError):
+        return False
+    return True
+
+
+def _check_port(host: str) -> bool:
+    """Only local bind targets can be probed without DNS or a remote host."""
+    return host.strip().strip("[]").lower() in _LOCAL_HOSTS
+
+
+def _tail(path: Path, lines: int = LOG_TAIL_LINES) -> str:
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            return "\n".join(line.rstrip("\n") for line in deque(handle, maxlen=lines))
+    except OSError:
+        return ""
+
+
+def check_models(client: httpx.Client, origin: str, key: str) -> None:
+    """Verify ``/v1/models`` with the configured client key."""
+    try:
+        response = client.get(
+            f"{origin}/v1/models",
+            headers={"Authorization": f"Bearer {key}"},
+        )
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, OSError, UnicodeError):
+        raise UpError(
+            f"GET {origin}/v1/models failed.",
+            "Check the gateway log.",
+        ) from None
+    if response.status_code in {401, 403}:
+        raise UpError(
+            f"GET {origin}/v1/models -> {response.status_code}: the running gateway "
+            "does not accept the key from .env.",
+            "Make FP_API_KEYS match the key the client sends and restart freeproxy "
+            "(a running gateway keeps its old key); freeproxy-up will not recreate "
+            "an existing .env.",
+        )
+    if not 200 <= response.status_code < 300:
+        raise UpError(
+            f"GET {origin}/v1/models -> {response.status_code}.",
+            "Check the gateway log and `uv run freeproxy-status`.",
+        )
+
+
+def _provider_count(cwd: Path, raw: Mapping[str, str]) -> int | None:
+    providers_file = Path((raw.get("FP_PROVIDERS_FILE") or "config/providers.json").strip())
+    if not providers_file.is_absolute():
+        providers_file = cwd / providers_file
+    try:
+        config = load_proxy_config(providers_file, env=raw)
+    except (ConfigurationError, OSError, UnicodeError):
+        return None
+    return sum(1 for provider in config.providers if provider.enabled)
+
+
+# ---------------------------------------------------------------------------
+# OpenCode
+
+
+def launch_opencode(*, origin: str, cwd: Path) -> None:
+    """Prepare and spawn OpenCode; the parent returns without waiting."""
+    try:
+        plan, notes = opencode.prepare(base_url=f"{origin}/v1", cwd=cwd)
+    except opencode.OpenCodeError as exc:
+        raise UpError(exc.message, exc.hint) from None
+    for note in notes:
+        print(note)
+    try:
+        subprocess.Popen(
+            plan.command,
+            env=plan.env,
+            cwd=str(cwd),
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise UpError(
+            f"cannot start {plan.command[0]} ({exc.strerror or type(exc).__name__}).",
+            opencode.INSTALL_HINT,
+        ) from None
+
+
+def _opencode_command() -> str:
+    return "opencode --standalone"
+
+
+# ---------------------------------------------------------------------------
+# Plan / run
+
+
+def _resolve_target(args: argparse.Namespace, raw: Mapping[str, str]) -> tuple[str, str, int]:
+    """Return (origin, host, port) after applying CLI overrides."""
+    if args.base_url:
+        origin = args.base_url
+        parts = urlsplit(origin)
+        host = parts.hostname or DEFAULT_HOST
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        return origin, host, port
+    host = (raw.get("FP_HOST") or "").strip() or DEFAULT_HOST
+    if args.port is not None:
+        port = args.port
+    else:
+        try:
+            port = int((raw.get("FP_PORT") or str(DEFAULT_PORT)).strip())
+        except ValueError:
+            port = DEFAULT_PORT
+    if not 1 <= port <= 65535:
+        port = DEFAULT_PORT
+    return _gateway_origin(host, port), host, port
+
+
+def _print_env(plan: EnvPlan) -> None:
+    print(f"Environment: {plan.path} ({plan.action})")
+    if plan.action in {"create", "overwrite", "would-create", "would-overwrite"}:
+        print("  client key stored in .env (value not printed)")
+
+
+def _render_plan(
+    *,
+    env_plan: EnvPlan,
+    origin: str,
+    ca_pending: bool,
+    args: argparse.Namespace,
+) -> str:
+    lines = [
+        "FreeProxyAPI up (dry run)",
+        f"  environment  {env_plan.path} ({env_plan.action})",
+        "  doctor       would run read-only checks and print findings",
+    ]
+    if ca_pending:
+        lines.append("  CA           would install the GigaChat CA bundle")
+    else:
+        lines.append("  CA           not needed")
+    if args.no_start:
+        lines.append(f"  gateway      would require {origin} to be running (--no-start)")
+    else:
+        lines.append(
+            f"  gateway      would reuse {origin} if healthy, otherwise start "
+            f"`{sys.executable} -m freeproxy`"
+        )
+    if args.no_opencode:
+        lines.append("  opencode     skipped (--no-opencode)")
+    else:
+        lines.append(f"  opencode     would launch `{_opencode_command()}`")
+    lines.append("No changes were made.")
+    return "\n".join(lines)
+
+
+def _run(args: argparse.Namespace) -> UpResult:
+    cwd = Path.cwd()
+    env_plan = ensure_env(
+        cwd,
+        port=args.port,
+        force_env=args.force_env,
+        dry_run=args.dry_run,
+    )
+    _print_env(env_plan)
+
+    raw = merged_env(cwd)
+    ca_pending = ca_needed(raw)
+    origin, host, port = _resolve_target(args, raw)
+
+    if args.dry_run:
+        print()
+        print(_render_plan(env_plan=env_plan, origin=origin, ca_pending=ca_pending, args=args))
+        return UpResult(origin=origin, log_path=None, provider_count=None, opencode="skipped")
+
+    # 2. Doctor -------------------------------------------------------------
+    print()
+    findings = run_checks(include_network=True, cwd=cwd)
+    print(render(findings))
+    errors = blocking_errors(findings, ca_pending=ca_pending)
+    if errors and not args.force:
+        raise UpError(
+            f"doctor found {len(errors)} blocking ERROR finding(s).",
+            "Fix them and re-run, or pass `--force` to continue anyway.",
+        )
+    if errors:
+        print("Continuing despite doctor ERROR findings because of --force.")
+
+    # 3. CA bundle ----------------------------------------------------------
+    if ca_pending:
+        print()
+        target = resolve_install_dir(env=raw, cwd=cwd)
+        if not args.yes and not _confirm_ca_install(target):
+            print("Skipping the GigaChat CA install (declined).")
+            print(f"CA bundle unchanged: {_ca_bundle_state(raw)}.")
+        else:
+            try:
+                # `up` is repairing a missing/unloadable bundle, so replace any
+                # leftover root/sub/bundle files instead of failing with a
+                # "refusing to overwrite" dead end.
+                result = install_ca(target, force=True)
+            except CAError as exc:
+                raise UpError(
+                    f"cannot install the GigaChat CA bundle: {exc}",
+                    "Run `uv run freeproxy-ca install --force` and check network "
+                    "access to gu-st.ru.",
+                ) from None
+            except (OSError, UnicodeError) as exc:
+                raise UpError(
+                    f"cannot write the GigaChat CA bundle to {target} "
+                    f"({exc.strerror if isinstance(exc, OSError) else 'encoding error'}).",
+                    "Check the target directory permissions.",
+                ) from None
+            print(f"CA bundle: {result.bundle}")
+            action = _persist_ca_bundle(env_plan.path, result.bundle)
+            if action == "preserved":
+                print(
+                    f"GIGA_CA_BUNDLE in {env_plan.path} already points to a "
+                    "loadable bundle; preserved."
+                )
+            else:
+                print(f"GIGA_CA_BUNDLE recorded in {env_plan.path}.")
+
+    # 4. Gateway ------------------------------------------------------------
+    print()
+    env = os.environ.copy()
+    if args.port is not None:
+        env["FP_PORT"] = str(args.port)
+    if args.base_url:
+        env["FP_HOST"] = host
+        env["FP_PORT"] = str(port)
+
+    gateway_log: Path | None = None
+    client = _new_client()
+    try:
+        if _health_ok(client, origin):
+            print(f"Gateway already running at {origin}.")
+        else:
+            if args.no_start:
+                raise UpError(
+                    f"the gateway is not reachable at {origin}.",
+                    "Start it with `uv run freeproxy` from the project root that has "
+                    ".env, or drop --no-start.",
+                )
+            if _check_port(host) and not _port_is_free(host, port):
+                raise UpError(
+                    f"port {port} on {host} is already in use, but nothing answered "
+                    f"/health at {origin}.",
+                    "Stop the process that holds the port, or choose a free port "
+                    "with `--port <port>` (or FP_PORT).",
+                )
+            gateway_log = log_path()
+            print(f"Starting the gateway at {origin} (log: {gateway_log}) ...")
+            process = start_gateway(
+                cwd=cwd,
+                env=env,
+                log_file=gateway_log,
+                pid_file=pid_path(),
+            )
+            if not _wait_for_health(client, origin, args.timeout):
+                _stop_spawned(process, pid_path())
+                tail = _tail(gateway_log)
+                print(f"--- {gateway_log} (last lines) ---", file=sys.stderr)
+                if tail:
+                    print(tail, file=sys.stderr)
+                raise UpError(
+                    f"the gateway did not become healthy at {origin} within {args.timeout:g}s.",
+                    "Check the log, the port, and `.env` for invalid FP_* values.",
+                )
+            print(f"Gateway is up at {origin}.")
+
+        key = _first_key(merged_env(cwd), "FP_API_KEYS") or env_plan.client_key
+        if not key:
+            raise UpError(
+                "no client API key is configured in .env.",
+                "Set FP_API_KEYS (freeproxy-up fills it when it creates .env).",
+            )
+        check_models(client, origin, key)
+        print("GET /v1/models -> 200 (client key accepted).")
+    finally:
+        client.close()
+
+    provider_count = _provider_count(cwd, merged_env(cwd))
+
+    # 5. OpenCode -----------------------------------------------------------
+    print()
+    if args.no_opencode:
+        opencode_state = "skipped"
+        print("OpenCode: skipped (--no-opencode).")
+    else:
+        print("Launching OpenCode ...")
+        launch_opencode(origin=origin, cwd=cwd)
+        opencode_state = "launched"
+
+    # 6. Summary ------------------------------------------------------------
+    print()
+    print("FreeProxyAPI ready")
+    print(f"  gateway   {origin}")
+    print(f"  log       {gateway_log or 'not started by freeproxy-up'}")
+    if provider_count is None:
+        print("  providers unknown")
+    else:
+        print(f"  providers {provider_count}")
+    print(f"  opencode  {opencode_state}")
+    return UpResult(
+        origin=origin,
+        log_path=gateway_log,
+        provider_count=provider_count,
+        opencode=opencode_state,
+    )
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="freeproxy-up",
+        description="Prepare .env, diagnose, start the gateway and launch OpenCode.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the plan and change nothing",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="install the GigaChat CA bundle without prompting",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="continue past doctor ERROR findings",
+    )
+    parser.add_argument(
+        "--force-env",
+        action="store_true",
+        help="back up and regenerate an existing .env (new keys)",
+    )
+    parser.add_argument(
+        "--no-opencode",
+        action="store_true",
+        help="start the gateway only; do not launch OpenCode",
+    )
+    parser.add_argument(
+        "--no-start",
+        action="store_true",
+        help="do not start the gateway; require it to be running already",
+    )
+    parser.add_argument(
+        "--port",
+        type=_port_argument,
+        help=f"gateway port override (default: FP_PORT or {DEFAULT_PORT})",
+    )
+    parser.add_argument(
+        "--base-url",
+        type=_origin_argument,
+        help="gateway origin override, for example http://127.0.0.1:8080",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=_timeout_argument,
+        default=DEFAULT_TIMEOUT,
+        help=f"seconds to wait for /health after starting (default: {DEFAULT_TIMEOUT:g})",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    try:
+        _run(args)
+    except UpError as error:
+        print(f"freeproxy-up: error: {error.message}", file=sys.stderr)
+        if error.hint:
+            print(f"  hint: {error.hint}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("freeproxy-up: interrupted", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
