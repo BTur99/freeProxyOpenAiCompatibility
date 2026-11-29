@@ -1,32 +1,32 @@
 # Continue
 
-Status: verified with the Continue CLI 1.5.47 on 2026-11-28 (headless
-`cn --config ... -p "Reply with exactly: continue-ok"` returned
-`continue-ok`). The VS Code/JetBrains extension shares the same
-`~/.continue/config.yaml` but was not separately verified.
+Статус: проверено с Continue CLI 1.5.47 2026-11-28 (headless-вызов
+`cn --config ... -p "Reply with exactly: continue-ok"` вернул
+`continue-ok`). Расширение для VS Code/JetBrains использует тот же
+`~/.continue/config.yaml`, но отдельно не проверялось.
 
-## Prerequisites
+## Предварительные требования
 
-- FreeProxyAPI is running at `http://127.0.0.1:8080`.
-- At least one native provider is authorized: `uv run freeproxy-auth status`.
-- You have a client key from `FP_API_KEYS`.
-- The Continue extension (VS Code or JetBrains) is installed.
-- The IDE can see the `FREEPROXY_API_KEY` environment variable.
+- FreeProxyAPI запущен на `http://127.0.0.1:8080`.
+- Авторизован хотя бы один нативный провайдер: `uv run freeproxy-auth status`.
+- У вас есть клиентский ключ из `FP_API_KEYS`.
+- Установлено расширение Continue (VS Code или JetBrains).
+- IDE видит переменную окружения `FREEPROXY_API_KEY`.
 
-## 1. Configure
+## 1. Настройка
 
 ```bash
 uv run freeproxy-setup --agent continue --dry-run
 uv run freeproxy-setup --agent continue
 ```
 
-The CLI writes `~/.continue/config.yaml`. YAML merging is not supported: an
-existing file is refused without `--force`, and `--force` backs it up and
-replaces it with only the generated model. If you already have a Continue
-config with other models, run `--print` and merge the generated model entry by
-hand instead of replacing the file.
+CLI записывает `~/.continue/config.yaml`. Слияние YAML не поддерживается:
+существующий файл отклоняется без `--force`, а `--force` делает backup и
+заменяет его одним сгенерированным блоком модели. Если у вас уже есть конфиг
+Continue с другими моделями, выполните `--print` и вручную добавьте
+сгенерированную запись модели вместо замены файла.
 
-Exact generated values:
+Точные сгенерированные значения:
 
 ```yaml
 name: FreeProxyAPI
@@ -44,10 +44,10 @@ models:
       - apply
 ```
 
-`apiKey` is a reference to an environment-backed secret, not the key itself.
-`apiBase` must include `/v1`; Continue appends `/chat/completions`.
+`apiKey` — ссылка на секрет из окружения, а не сам ключ. `apiBase` должен
+содержать `/v1`; Continue дописывает `/chat/completions`.
 
-## 2. Set the API key
+## 2. Установка ключа API
 
 ```bash
 export FREEPROXY_API_KEY="<client key>"
@@ -59,46 +59,46 @@ PowerShell:
 $env:FREEPROXY_API_KEY = "<client key>"
 ```
 
-The **extension process** must inherit this variable. If you launch the IDE
-from a desktop icon, a shell `export` may not reach it; start the IDE from a
-terminal that has the variable, or set it in your OS user environment. Do not
-paste the key into `config.yaml` and do not commit the config.
+Переменную должен унаследовать **процесс расширения**. Если вы запускаете IDE с
+ярлыка на рабочем столе, `export` из shell может до него не дойти; запускайте
+IDE из терминала с этой переменной или задайте её в пользовательском окружении
+ОС. Не вставляйте ключ в `config.yaml` и не коммитьте конфиг.
 
-## 3. Verify
+## 3. Проверка
 
-First check what the CLI would do:
+Сначала проверьте, что сделает CLI:
 
 ```bash
 uv run freeproxy-setup --agent continue --dry-run
 ```
 
-Expected `action: would-create` for a new file, or `would-refuse` when a file
-exists and `--force` was not passed. After writing, verify headlessly with the
-Continue CLI (1.5.47, verified 2026-11-28):
+Ожидается `action: would-create` для нового файла или `would-refuse`, если файл
+существует и `--force` не передан. После записи проверьте headless-режимом
+через Continue CLI (1.5.47, проверено 2026-11-28):
 
 ```bash
 export FREEPROXY_API_KEY="<client key>"
 cn --config ~/.continue/config.yaml -p "Reply with exactly: continue-ok" --readonly
 ```
 
-Expected output: `continue-ok`.
+Ожидаемый вывод: `continue-ok`.
 
-For the VS Code/JetBrains extension, open Continue chat, select
-`FreeProxyAPI Auto`, and send:
+В расширении VS Code/JetBrains откройте чат Continue, выберите
+`FreeProxyAPI Auto` и отправьте:
 
 ```text
 Reply with exactly: continue-ok
 ```
 
-Expected reply: `continue-ok`. The extension shares the same `config.yaml` but
-was not separately verified in this environment.
+Ожидаемый ответ: `continue-ok`. Расширение использует тот же `config.yaml`, но
+в этой среде отдельно не проверялось.
 
-## Models
+## Модели
 
-The generated entry uses `auto`. To add another alias, duplicate the entry and
-change `name` and `model`:
+Сгенерированная запись использует `auto`. Чтобы добавить другой alias,
+скопируйте запись и измените `name` и `model`:
 
-| `model` | Route |
+| `model` | Маршрут |
 | --- | --- |
 | `auto` | GLM Flash → Qwen Max → DeepSeek Chat |
 | `fast` | GLM Flash → Qwen Plus → DeepSeek Chat |
@@ -106,33 +106,35 @@ change `name` and `model`:
 | `reasoning` | DeepSeek Reasoner → GLM 5.3 → Qwen Max |
 | `vision` | Qwen 3.8 Max → GLM-5v |
 
-Namespaced IDs such as `glm/glm-4.7` and `deepseek/deepseek-chat` are accepted
-by the gateway and bypass alias fallback.
+Namespaced ID, например `glm/glm-4.7` и `deepseek/deepseek-chat`, шлюз
+принимает, и они обходят alias-fallback.
 
-## Limitations
+## Ограничения
 
-- Verified via the Continue CLI in headless (`-p`) mode on 2026-11-28; the
-  VS Code/JetBrains extension was not separately verified.
-- Edit, apply and the agent/tool loop were not exercised.
-- Tool calling is forwarded by the gateway; the native providers use a prompt
-  shim. Continue's tool/agent loop was not tested.
-- Vision input is downgraded to `[image]` by the native providers.
-- The CLI writes a single complete YAML file; it cannot merge into an
-  existing multi-model config. Use `--print` plus manual editing.
-- Continue resolves `${{ secrets.… }}` from its environment; a GUI-launched
-  IDE may not see a terminal-only export.
+- Проверено через Continue CLI в headless-режиме (`-p`) 2026-11-28; расширение
+  VS Code/JetBrains отдельно не проверялось.
+- Edit, apply и цикл агента/инструментов не проверялись.
+- Tool calling шлюз пересылает; нативные провайдеры используют prompt shim.
+  Цикл инструментов/агента Continue не тестировался.
+- Нативные провайдеры понижают изображения до `[image]`.
+- CLI пишет один полный YAML-файл; он не умеет объединяться с существующим
+  конфигом, где уже есть несколько моделей. Используйте `--print` и ручное
+  редактирование.
+- Continue разрешает `${{ secrets.… }}` из своего окружения; IDE, запущенная
+  из GUI, может не видеть `export` только из терминала.
 
-## Troubleshooting
+## Устранение неполадок
 
-- **401 `invalid_api_key`** — the extension cannot see `FREEPROXY_API_KEY`, or
-  the value is not in `FP_API_KEYS`. Restart the IDE from a shell that has the
-  variable, then reload the Continue extension.
-- **404 `model_not_found`** — `model` is not an alias or namespaced ID from
-  `/v1/models`, or `apiBase` is missing `/v1`.
-- **429 `rate_limit_exceeded`** — read `Retry-After` and `X-RateLimit-*`.
-  Reduce concurrent chat/edit requests; the default client concurrency is 2.
-- **503 `provider_unavailable`** — every alias candidate is unavailable or in
-  cooldown. Check `/readyz`, `/admin/status` and the gateway log.
-- **Streaming stops** — the gateway sends a terminal `stream_interrupted`
-  event; retry or use a direct model. Fallback happens only before the first
-  byte.
+- **401 `invalid_api_key`** — расширение не видит `FREEPROXY_API_KEY` или
+  значения нет в `FP_API_KEYS`. Перезапустите IDE из shell с этой переменной,
+  затем перезагрузите расширение Continue.
+- **404 `model_not_found`** — `model` не alias и не namespaced ID из
+  `/v1/models`, либо в `apiBase` нет `/v1`.
+- **429 `rate_limit_exceeded`** — смотрите `Retry-After` и `X-RateLimit-*`.
+  Уменьшите число одновременных chat/edit-запросов; клиентская concurrency по
+  умолчанию — 2.
+- **503 `provider_unavailable`** — все кандидаты alias'а недоступны или в
+  cooldown. Проверьте `/readyz`, `/admin/status` и лог шлюза.
+- **Streaming останавливается** — шлюз отправляет терминальное событие
+  `stream_interrupted`; повторите или используйте прямую модель. Fallback
+  возможен только до первого байта.

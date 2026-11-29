@@ -1,86 +1,86 @@
 # Claude Code
 
-Status: incompatible without a bridge (not live-verified) on 2026-11-28.
-Claude Code speaks the Anthropic Messages API; FreeProxyAPI exposes an
-OpenAI-compatible API. Do not point Claude Code at the gateway directly.
+Статус: несовместим без моста (вживую не проверялось) 2026-11-28. Claude Code
+говорит на Anthropic Messages API; FreeProxyAPI предоставляет
+OpenAI-совместимый API. Не направляйте Claude Code на шлюз напрямую.
 
-## Prerequisites
+## Предварительные требования
 
-- Claude Code is installed.
-- A translation bridge is available (see below).
-- FreeProxyAPI is running at `http://127.0.0.1:8080`.
-- You have a client key from `FP_API_KEYS`.
+- Claude Code установлен.
+- Доступен мост-транслятор (см. ниже).
+- FreeProxyAPI запущен на `http://127.0.0.1:8080`.
+- У вас есть клиентский ключ из `FP_API_KEYS`.
 
-## Why a bridge is required
+## Зачем нужен мост
 
-Claude Code sends Anthropic Messages requests to `POST /v1/messages`, with
-Anthropic-shaped messages, tool use and streaming events. FreeProxyAPI serves
-`POST /v1/chat/completions` with OpenAI-shaped messages, `tool_calls` and SSE
-chunks. The two protocols are not interchangeable, so a direct configuration
-fails; the gateway does not expose `/v1/messages`.
+Claude Code отправляет запросы Anthropic Messages на `POST /v1/messages` с
+сообщениями в формате Anthropic, tool use и событиями streaming. FreeProxyAPI
+обслуживает `POST /v1/chat/completions` с сообщениями в формате OpenAI,
+`tool_calls` и SSE-чанками. Протоколы невзаимозаменяемы, поэтому прямая
+настройка не работает; шлюз не предоставляет `/v1/messages`.
 
 ```text
 Claude Code  ──Anthropic Messages──▶  bridge  ──OpenAI chat──▶  FreeProxyAPI
 ```
 
-## 1. Configure
+## 1. Настройка
 
-`freeproxy-setup` deliberately writes nothing for Claude Code:
+`freeproxy-setup` намеренно ничего не пишет для Claude Code:
 
 ```bash
 uv run freeproxy-setup --agent claude
 ```
 
-It prints the incompatibility and points at a bridge. Two approaches:
+Он печатает информацию о несовместимости и указывает на мост. Два подхода:
 
-1. **LiteLLM proxy** — run a local proxy that accepts Anthropic Messages
-   requests and forwards them to the gateway's OpenAI-compatible endpoint.
-   See the [LiteLLM documentation](https://docs.litellm.ai/).
-2. **claude-code-router** — route Claude Code requests to an
-   OpenAI-compatible provider. See
+1. **Прокси LiteLLM** — запустите локальный прокси, который принимает запросы
+   Anthropic Messages и пересылает их на OpenAI-совместимый эндпоинт шлюза.
+   См. [документацию LiteLLM](https://docs.litellm.ai/).
+2. **claude-code-router** — направляйте запросы Claude Code в
+   OpenAI-совместимый провайдер. См.
    [musistudio/claude-code-router](https://github.com/musistudio/claude-code-router).
 
-The general shape is the same:
+Общая схема одна и та же:
 
-- Run the bridge on loopback.
-- Point the bridge at `http://127.0.0.1:8080/v1`.
-- Configure Claude Code to use the bridge as its Anthropic endpoint and a
-  token issued by the bridge.
+- Запускайте мост на loopback.
+- Направьте мост на `http://127.0.0.1:8080/v1`.
+- Настройте Claude Code на использование моста как Anthropic-эндпоинта и
+  токена, выданного мостом.
 
-Exact Claude Code and bridge settings depend on the bridge version and are
-**not verified here**; follow the bridge's own documentation. Do not copy an
-unverified configuration from this page.
+Точные настройки Claude Code и моста зависят от версии моста и **здесь не
+проверялись**; следуйте документации моста. Не копируйте непроверенную
+конфигурацию с этой страницы.
 
-A native `/v1/messages` endpoint on the gateway is tracked as a future issue;
-until then a bridge is the supported route.
+Нативный эндпоинт `/v1/messages` в шлюзе отмечен как будущая задача; до его
+появления поддерживаемый путь — мост.
 
-## 2. Set the API key
+## 2. Установка ключа API
 
-The bridge needs the gateway key:
+Мосту нужен ключ шлюза:
 
 ```bash
 export FREEPROXY_API_KEY="<client key>"
 ```
 
-Claude Code should authenticate to the bridge with the bridge's own token, not
-with the gateway key. Keep both values in the environment or the bridge's
-secret store; never put them in a committed config or a screenshot.
+Claude Code должен аутентифицироваться в мосте его собственным токеном, а не
+ключом шлюза. Храните оба значения в окружении или в secret store моста;
+никогда не кладите их в закоммиченный конфиг или на скриншот.
 
-## 3. Verify
+## 3. Проверка
 
-After the bridge is running and Claude Code points at it, send a short prompt
-through Claude Code:
+После запуска моста и настройки Claude Code на него отправьте короткий промпт
+через Claude Code:
 
 ```text
 Reply with exactly: claude-ok
 ```
 
-Expected reply: `claude-ok`. This is a **manual, unverified** path; the bridge
-and Claude Code were not installed in the verification environment.
+Ожидаемый ответ: `claude-ok`. Это **ручной, непроверенный** путь; мост и
+Claude Code не устанавливались в среде проверки.
 
-## Models
+## Модели
 
-The bridge maps Claude Code model names to gateway models. Map them to:
+Мост сопоставляет имена моделей Claude Code с моделями шлюза. Сопоставьте их с:
 
 - `auto` — GLM Flash → Qwen Max → DeepSeek Chat.
 - `fast` — GLM Flash → Qwen Plus → DeepSeek Chat.
@@ -88,31 +88,32 @@ The bridge maps Claude Code model names to gateway models. Map them to:
 - `reasoning` — DeepSeek Reasoner → GLM 5.3 → Qwen Max.
 - `vision` — Qwen 3.8 Max → GLM-5v.
 
-Namespaced IDs such as `deepseek/deepseek-reasoner` bypass alias fallback.
-The exact mapping syntax belongs to the bridge.
+Namespaced ID, например `deepseek/deepseek-reasoner`, обходят alias-fallback.
+Точный синтаксис сопоставления задаёт сам мост.
 
-## Limitations
+## Ограничения
 
-- No direct support: Claude Code cannot use the OpenAI-compatible endpoint
-  without a translation layer.
-- Tool use, thinking/reasoning blocks and streaming event translation depend
-  entirely on the bridge and were not verified here.
-- Vision input is downgraded to `[image]` by the native providers even when
-  the bridge forwards images.
-- Anthropic-specific features may be dropped or emulated by the bridge.
-- A future native `/v1/messages` endpoint may remove the bridge requirement;
-  it does not exist yet.
+- Прямой поддержки нет: Claude Code не может использовать OpenAI-совместимый
+  эндпоинт без слоя трансляции.
+- Трансляция tool use, блоков thinking/reasoning и событий streaming целиком
+  зависит от моста и здесь не проверялась.
+- Нативные провайдеры понижают изображения до `[image]`, даже когда мост
+  пересылает изображения.
+- Специфичные для Anthropic возможности мост может отбрасывать или
+  эмулировать.
+- Будущий нативный эндпоинт `/v1/messages` может убрать необходимость в мосте;
+  сейчас его нет.
 
-## Troubleshooting
+## Устранение неполадок
 
-- **404 on `/v1/messages`** — Claude Code is pointed at the gateway directly.
-  Point it at the bridge instead.
-- **401 `invalid_api_key`** — the bridge is using the wrong gateway key, or
-  Claude Code is using the gateway key where the bridge expects its own token.
-- **429 `rate_limit_exceeded`** — the bridge or Claude Code retries can
-  multiply requests; read `Retry-After` and `X-RateLimit-*`.
-- **503 `provider_unavailable`** — every alias candidate is unavailable or in
-  cooldown. Check `/readyz` and the gateway log.
-- **Streaming stops or tool calls break** — the bridge's Anthropic/OpenAI
-  translation is the likely cause; test the gateway directly with `curl`
-  before changing gateway settings.
+- **404 на `/v1/messages`** — Claude Code направлен прямо на шлюз. Направьте
+  его на мост.
+- **401 `invalid_api_key`** — мост использует неверный ключ шлюза или Claude
+  Code передаёт ключ шлюза туда, где мост ждёт собственный токен.
+- **429 `rate_limit_exceeded`** — повторы моста или Claude Code могут умножать
+  запросы; смотрите `Retry-After` и `X-RateLimit-*`.
+- **503 `provider_unavailable`** — все кандидаты alias'а недоступны или в
+  cooldown. Проверьте `/readyz` и лог шлюза.
+- **Streaming останавливается или ломаются tool calls** — вероятная причина в
+  трансляции Anthropic/OpenAI на стороне моста; прежде чем менять настройки
+  шлюза, проверьте шлюз напрямую через `curl`.

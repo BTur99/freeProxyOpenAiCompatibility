@@ -1,58 +1,57 @@
 # Cursor
 
-Status: **incompatible** with Cursor 3.32.10 (checked 2026-11-28).
+Статус: **несовместим** с Cursor 3.32.10 (проверено 2026-11-28).
 
-## Why it does not work
+## Почему это не работает
 
-- The Cursor IDE 3.32.10 no longer exposes an **Override OpenAI Base URL**
-  setting, and its model settings do not accept a custom OpenAI-compatible
-  endpoint.
-- The Cursor Agent CLI (`cursor-agent`, build `2026.11.22`) uses Cursor's
-  proprietary API. Pointed at the gateway with
-  `--endpoint http://127.0.0.1:8080/v1`, it called
-  `POST /v1/auth/exchange_user_api_key` and failed with 404 — it does not speak
-  the OpenAI Chat Completions protocol.
+- В Cursor IDE 3.32.10 больше нет настройки **Override OpenAI Base URL**, а
+  настройки моделей не принимают произвольный OpenAI-совместимый эндпоинт.
+- Cursor Agent CLI (`cursor-agent`, сборка `2026.11.22`) использует
+  проприетарный API Cursor. При указании шлюза через
+  `--endpoint http://127.0.0.1:8080/v1` он вызвал
+  `POST /v1/auth/exchange_user_api_key` и получил 404 — он не говорит на
+  протоколе OpenAI Chat Completions.
 
-`freeproxy-setup --agent cursor` therefore only prints the values; it cannot
-configure Cursor.
+Поэтому `freeproxy-setup --agent cursor` только печатает значения; настроить
+Cursor он не может.
 
-## Alternatives
+## Альтернативы
 
-Use an agent with native OpenAI-compatible provider support:
+Используйте агент с нативной поддержкой OpenAI-совместимых провайдеров:
 
-- OpenCode (verified);
-- Codex CLI ≤ 0.80.x (verified) or a Responses bridge for newer versions;
-- Continue (verified via CLI);
-- Cline / Roo Code (verified manually in the UI).
+- OpenCode (проверено);
+- Codex CLI ≤ 0.80.x (проверено) или мост Responses для более новых версий;
+- Continue (проверено через CLI);
+- Cline / Roo Code (проверено вручную в UI).
 
-Older Cursor builds that still had an OpenAI base URL override may work, but
-pinning an old IDE build is not recommended and was not verified with this
-gateway. If Cursor brings the override back, use the values below.
+Старые сборки Cursor, где ещё была настройка OpenAI base URL, могут работать,
+но закреплять старую сборку IDE не рекомендуется, и с этим шлюзом она не
+проверялась. Если Cursor вернёт эту настройку, используйте значения ниже.
 
-## Values (for reference)
+## Значения (для справки)
 
 - Base URL: `http://127.0.0.1:8080/v1`
-- API key: a client key from `FP_API_KEYS` (never paste it into a file in this
-  repository)
-- Model IDs: `auto`, `coding`, `reasoning`, `fast`, `vision`, or namespaced
-  IDs such as `deepseek/deepseek-chat`
+- API key: клиентский ключ из `FP_API_KEYS` (никогда не вставляйте его в файл в
+  этом репозитории)
+- Model ID: `auto`, `coding`, `reasoning`, `fast`, `vision` или namespaced ID,
+  например `deepseek/deepseek-chat`
 
-## Limitations
+## Ограничения
 
-- Cursor 3.32.10 has no **Override OpenAI Base URL** setting, so the values
-  above cannot be applied in the IDE.
-- The Cursor Agent CLI (`cursor-agent`) speaks Cursor's proprietary API and
-  fails against the gateway (`/v1/auth/exchange_user_api_key` → 404).
-- Vision and reasoning modes are not exposed to an external OpenAI-compatible
-  gateway in this version.
-- `freeproxy-setup --agent cursor` is reference-only: it cannot configure the
-  IDE or the CLI.
+- В Cursor 3.32.10 нет настройки **Override OpenAI Base URL**, поэтому значения
+  выше нельзя применить в IDE.
+- Cursor Agent CLI (`cursor-agent`) говорит на проприетарном API Cursor и не
+  работает со шлюзом (`/v1/auth/exchange_user_api_key` → 404).
+- В этой версии режимы vision и reasoning не доступны внешнему
+  OpenAI-совместимому шлюзу.
+- `freeproxy-setup --agent cursor` работает только как справка: он не может
+  настроить ни IDE, ни CLI.
 
-## Test evidence
+## Свидетельства проверки
 
 ```text
 POST http://127.0.0.1:8080/v1/auth/exchange_user_api_key -> 404
 agent: "Warning: The provided API key is invalid."
 ```
 
-The IDE 3.32.10 settings UI has no `Override OpenAI Base URL` field.
+В интерфейсе настроек IDE 3.32.10 нет поля `Override OpenAI Base URL`.
