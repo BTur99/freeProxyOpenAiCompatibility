@@ -5,6 +5,20 @@ from typing import Any
 
 from fastapi.responses import JSONResponse
 
+AUTHENTICATION_HINT = (
+    "Send a client key from FP_API_KEYS as `Authorization: Bearer <key>`. "
+    "Run `freeproxy-doctor` if the gateway rejects it."
+)
+ADMIN_HINT = "Use X-Admin-Key with FP_ADMIN_API_KEY."
+MODEL_NOT_FOUND_HINT = "Call `GET /v1/models`; model IDs are case-sensitive."
+PROVIDER_NOT_FOUND_HINT = "Call `GET /v1/models`; provider IDs are case-sensitive."
+PAYLOAD_TOO_LARGE_HINT = "Reduce the request body or split the conversation."
+PROVIDER_UNAVAILABLE_HINT = (
+    "Check provider auth with `uv run freeproxy-auth status` and `freeproxy-doctor`; "
+    "the provider may be in cooldown."
+)
+RATE_LIMIT_HINT = "Retry shortly; reduce concurrency."
+
 
 class ProxyError(Exception):
     """Base error with an OpenAI-compatible representation."""
@@ -19,6 +33,7 @@ class ProxyError(Exception):
         retry_after: int | None = None,
         headers: Mapping[str, str] | None = None,
         provider: str | None = None,
+        hint: str | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -28,6 +43,7 @@ class ProxyError(Exception):
         self.retry_after = retry_after
         self.headers = dict(headers or {})
         self.provider = provider
+        self.hint = hint.strip() if hint and hint.strip() else None
         if retry_after is not None:
             self.headers.setdefault("Retry-After", str(max(1, retry_after)))
 
@@ -40,6 +56,8 @@ class ProxyError(Exception):
         }
         if self.provider:
             error["provider"] = self.provider
+        if self.hint:
+            error["hint"] = self.hint
         return {"error": error}
 
     def response(self) -> JSONResponse:
@@ -58,6 +76,7 @@ class AuthenticationError(ProxyError):
             code="invalid_api_key",
             error_type="authentication_error",
             headers={"WWW-Authenticate": "Bearer"},
+            hint=AUTHENTICATION_HINT,
         )
 
 
@@ -68,6 +87,7 @@ class AdminAuthorizationError(ProxyError):
             status_code=403,
             code="admin_forbidden",
             error_type="permission_error",
+            hint=ADMIN_HINT,
         )
 
 
@@ -88,6 +108,7 @@ class PayloadTooLarge(ProxyError):
             status_code=413,
             code="payload_too_large",
             error_type="invalid_request_error",
+            hint=PAYLOAD_TOO_LARGE_HINT,
         )
 
 
@@ -98,6 +119,7 @@ class ModelNotFound(ProxyError):
             status_code=404,
             code="model_not_found",
             error_type="invalid_request_error",
+            hint=MODEL_NOT_FOUND_HINT,
         )
 
 
@@ -108,6 +130,7 @@ class ProviderNotFound(ProxyError):
             status_code=404,
             code="provider_not_found",
             error_type="invalid_request_error",
+            hint=PROVIDER_NOT_FOUND_HINT,
         )
 
 
@@ -116,13 +139,18 @@ class RateLimitExceeded(ProxyError):
         self,
         message: str,
         *,
-        retry_after: int,
+        retry_after: int | None = None,
         scope: str,
         headers: Mapping[str, str] | None = None,
         provider: str | None = None,
     ) -> None:
         merged = dict(headers or {})
         merged.setdefault("X-RateLimit-Scope", scope)
+        hint = (
+            f"Retry after {max(1, retry_after)}s; reduce concurrency or use a lower request rate."
+            if retry_after is not None
+            else RATE_LIMIT_HINT
+        )
         super().__init__(
             message,
             status_code=429,
@@ -131,6 +159,7 @@ class RateLimitExceeded(ProxyError):
             retry_after=retry_after,
             headers=merged,
             provider=provider,
+            hint=hint,
         )
         self.scope = scope
 
@@ -150,6 +179,7 @@ class ProviderUnavailable(ProxyError):
             error_type="service_unavailable_error",
             retry_after=retry_after,
             provider=provider,
+            hint=PROVIDER_UNAVAILABLE_HINT,
         )
 
 
@@ -162,6 +192,7 @@ class ProviderBusy(ProxyError):
             error_type="service_unavailable_error",
             retry_after=retry_after,
             provider=provider,
+            hint=PROVIDER_UNAVAILABLE_HINT,
         )
 
 
