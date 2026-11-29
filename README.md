@@ -71,6 +71,23 @@ OpenCode / OpenAI SDK / curl
 
 ## Быстрый старт
 
+### 0. Одна команда
+
+```bash
+uv run freeproxy-up
+```
+
+`freeproxy-up` создаёт `.env` с client/admin ключами (0600, значения не
+печатаются), прогоняет `freeproxy-doctor`, при необходимости ставит CA
+Минцифры для GigaChat, запускает gateway и открывает OpenCode. Если у уже
+существующего `.env` были права шире `0600`, `up` ужимает их до `0600` и
+сообщает об этом. Невалидный `GIGA_CA_BUNDLE` переустанавливается и
+заменяется; загружаемый существующий путь сохраняется. Полезные
+режимы: `--dry-run` (только план), `--no-opencode`, `--no-start`, `--yes`
+(без вопросов), `--force-env` (пересоздать `.env` с бэкапом). Бэкап `.env`
+создаётся с правами `0600`; если бэкап не удался, `up` не перезаписывает
+`.env`. Ручной путь — ниже.
+
 ### 1. Требования
 
 - Python **3.12+**
@@ -186,6 +203,133 @@ opencode
 [Cline](docs/agents/cline.md), [Roo Code](docs/agents/roo.md),
 [Cursor](docs/agents/cursor.md), [Claude Code](docs/agents/claude.md).
 
+### Быстрый запуск: `freeproxy-opencode`
+
+Лаунчер делает всё перечисленное выше за один шаг: проверяет запущенный шлюз
+(`/health` и `/v1/models` с ключом), создаёт `opencode.jsonc` из
+`examples/opencode.jsonc`, если файла ещё нет, экспортирует первый клиентский
+ключ из `FP_API_KEYS` в `FREEPROXY_API_KEY` и запускает `opencode --standalone`.
+Значение ключа нигде не печатается.
+
+```bash
+uv run freeproxy-opencode                  # проверить шлюз и запустить OpenCode
+uv run freeproxy-opencode --dry-run        # показать команду и имя env-переменной
+uv run freeproxy-opencode --model freeproxy/giga-ultra
+uv run freeproxy-opencode --base-url http://127.0.0.1:8080/v1
+uv run freeproxy-opencode --force          # перезаписать opencode.jsonc (с бэкапом)
+```
+
+Шлюз лаунчер не запускает: если `/health` недоступен, он подскажет
+`uv run freeproxy`. Существующий `opencode.jsonc` не перезаписывается без
+`--force`; при `--force` рядом остаётся `opencode.jsonc.bak-YYYYmmdd-HHMMSS`.
+Аргументы после `--` передаются OpenCode как есть. Exit code: `0` — запуск или
+`--dry-run`, `1` — ошибка конфигурации/шлюза/бинарника, `2` — неверные
+аргументы. Полная генерация конфига остаётся за `freeproxy-setup --agent
+opencode`; этот лаунчер только использует готовый пример.
+
+## Диагностика
+
+Перед тем как что-то менять, запустите read-only диагностику:
+
+```bash
+uv run freeproxy-doctor          # человекочитаемые проверки и подсказки
+uv run freeproxy-doctor --json   # машиночитаемый вывод
+uv run freeproxy-doctor --no-network
+```
+
+Доктор проверяет расположение и права `.env`, загрузку `Settings`, клиентские
+и admin-ключи (только длины), токены в auth store, GigaChat CA bundle,
+Playwright/Chromium, `config/providers.json` и запущенный шлюз (`/health`,
+`/readyz`, `/v1/models`). Exit code `0` — нет ERROR, `1` — есть хотя бы одна
+ERROR. Секреты в вывод не попадают. `FP_HOST` — это голое имя хоста или IP
+без схемы и порта; IPv6 можно писать как `::1` или `[::1]`. Подробнее:
+[docs/troubleshooting.md](docs/troubleshooting.md).
+
+### Статус запущенного шлюза
+
+`freeproxy-status` показывает, что реально запущено сейчас: адрес шлюза,
+`/health`, `/readyz`, здоровье провайдеров и breaker/RPM из
+`/admin/providers` (или количество моделей из `/v1/models`), а также
+провайдеров из конфига, alias'ы, auth store и лимиты.
+
+```bash
+uv run freeproxy-status            # человекочитаемый отчёт
+uv run freeproxy-status --json     # машиночитаемый вывод
+uv run freeproxy-status --no-network
+uv run freeproxy-status --strict   # exit 1, если шлюз down/not ready
+```
+
+`--strict` также возвращает `1`, если не включён ни один провайдер. Без
+`--strict` exit code всегда `0`. Вывод содержит только длины токенов,
+флаги SET/MISSING, пути и HTTP-статусы, без значений секретов. Адрес можно
+переопределить через `--base-url http://host:port`; credentials, путь,
+query и fragment в нём отклоняются. Ошибки чтения `.env` или
+`config/providers.json` (права доступа, не-UTF-8) выводятся как ERROR-секции
+`settings` / `config` и не прерывают остальные проверки.
+
+### CA bundle для GigaChat
+
+GigaChat отдаёт TLS с цепочкой Russian Trusted Root/Sub CA, которой нет в
+стандартном trust store Python. Скачайте и проверьте bundle одной командой:
+
+```bash
+uv run freeproxy-ca install                 # secrets/certs или каталог GIGA_CA_BUNDLE
+uv run freeproxy-ca install --dir secrets/certs --force
+uv run freeproxy-ca check                   # проверить существующий bundle
+uv run freeproxy-ca check --json
+```
+
+`install` скачивает оба сертификата, валидирует их через `ssl`, атомарно
+пишет `russian_trusted_root_ca.pem`, `russian_trusted_sub_ca.pem` и
+`giga-ca-bundle.pem` с правами `600` и в конце печатает строку
+`GIGA_CA_BUNDLE=<путь>`. Существующие файлы не перезаписываются без
+`--force`; с ним рядом остаётся бэкап `.bak-YYYYmmdd-HHMMSS`. `check`
+возвращает `0` для загружаемого bundle и `1` иначе; `--json` отдаёт
+`{ok, path, size, error?}`. Если `gu-st.ru` не проходит проверку сертификата
+(сайт отдаёт ту самую цепочку), загрузка один раз повторяется без проверки с
+явным предупреждением; остальные запросы и сам шлюз проверку не отключают.
+Exit code: `0` — успех, `1` — ошибка, `2` — неверные аргументы.
+
+### Остановка и логи
+
+```bash
+uv run freeproxy-down              # остановить gateway, запущенный freeproxy-up
+uv run freeproxy-down --dry-run
+uv run freeproxy-logs              # последние 100 строк
+uv run freeproxy-logs -n 200
+uv run freeproxy-logs --follow
+```
+
+`freeproxy-down` читает PID-файл из `$XDG_STATE_HOME/freeproxy` (по умолчанию
+`~/.local/state/freeproxy`), проверяет через `/proc/<pid>/cmdline`, что это
+действительно freeproxy, и только затем шлёт SIGTERM (при необходимости —
+SIGKILL). Чужие процессы не трогаются. `--force` без PID-файла ищет
+слушателя порта: сначала проверяет, что `/health` отвечает payload'ом
+FreeProxyAPI, затем находит PID по `/proc/net/tcp` и fd-ссылкам и повторяет
+проверку `cmdline` перед сигналом; если порт занят чужим сервисом, сигнал не
+отправляется. `freeproxy-logs` читает `gateway.log` оттуда же; `--path`
+задаёт другой файл.
+
+Exit codes:
+
+| Команда | Код | Значение |
+|---|---|---|
+| `freeproxy-down` | `0` | остановлено; или шлюз не запущен / stale PID-файл удалён |
+| | `1` | сигнал отклонён, процесс не завершился или нужен ручной stop |
+| | `2` | неверные аргументы (argparse) |
+| `freeproxy-logs` | `0` | хвост показан; `--follow` завершён по Ctrl+C |
+| | `1` | файла нет или его нельзя прочитать |
+| | `2` | неверные аргументы (argparse) |
+
+`--follow` повторяет поведение `tail -f`: при переименовании и создании нового
+файла переоткрывает его с начала, при обрезании на месте (`copytruncate` или
+`> gateway.log`) возвращается к смещению 0 и читает заново; неполная строка
+показывается только после прихода `\n`.
+
+`freeproxy-down` и `freeproxy-logs` используют `/proc` (`cmdline`, `net/tcp`,
+`fd`), поэтому управление фоновым шлюзом поддержано только на Linux.
+`freeproxy-down --json` печатает `{running, pid, action, stopped, error?}`.
+
 ## Модели и alias'ы
 
 Пространства имён:
@@ -210,6 +354,29 @@ Alias'ы из `config/providers.json`:
 Любую модель можно вызвать и напрямую: `"model": "qwen/qwen3.7-max"`.
 Заголовок `X-FreeProxy-Provider: qwen` принудительно сужает alias до одного
 провайдера.
+
+### Смотреть модели: `freeproxy-models`
+
+`freeproxy-models` показывает alias'ы, провайдеров, префиксы и списки моделей
+без догадок. Локальные данные берутся из `Settings` и
+`config/providers.json`; если шлюз запущен, команда дополнительно читает
+`GET /v1/models` (первый клиентский ключ, 3 с, без redirects) и показывает,
+что реально рекламируется клиентам. Если шлюз недоступен, выводится
+примечание и локальный конфиг.
+
+```bash
+uv run freeproxy-models              # alias'ы, провайдеры и /v1/models
+uv run freeproxy-models --json       # машиночитаемый вывод
+uv run freeproxy-models --no-network # только локальный конфиг, без HTTP
+uv run freeproxy-models --provider giga
+uv run freeproxy-models --aliases    # только alias'ы (человекочитаемый вывод)
+```
+
+`--json` отдаёт `aliases`, `providers` (`id`, `prefix`, `enabled`, `models`,
+`default_model`), `advertised`, `source` (`gateway`/`local`) и `default_alias`.
+Значения ключей не печатаются. Exit code: `0` — успех, `1` — ошибка
+настроек/конфига, `2` — неверные аргументы (включая неизвестный
+`--provider`).
 
 Список моделей обновляется из upstream'ов в фоне (`/models`), TTL задаётся
 `FP_MODEL_DISCOVERY_TTL_SECONDS`. После успешного discovery `/v1/models`

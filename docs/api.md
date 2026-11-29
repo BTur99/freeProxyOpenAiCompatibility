@@ -202,6 +202,10 @@ curl -H "Authorization: Bearer <key>" http://127.0.0.1:8080/v1/models
 upstream'а; статический список из конфига используется, пока discovery не удался.
 Alias'ы и маршрутизация при этом продолжают принимать настроенные ID.
 
+Посмотреть alias'ы, провайдеров и тот же список моделей без запуска клиента:
+`uv run freeproxy-models` (`--json`, `--no-network`, `--provider`, `--aliases`);
+подробнее — [README](../README.md#модели-и-aliasы).
+
 ## Операционные endpoints
 
 ### `GET /health`
@@ -274,10 +278,17 @@ curl http://127.0.0.1:8080/admin/status \
     "type": "invalid_request_error",
     "code": "invalid_request_error",
     "param": null,
-    "provider": "glm"
+    "provider": "glm",
+    "hint": "Optional actionable suggestion"
   }
 }
 ```
+
+Поле `hint` опционально: шлюз добавляет его, когда знает следующее действие.
+Например: `401` → отправить client key из `FP_API_KEYS`; `404` → посмотреть
+`GET /v1/models`; `429` → повторить после `retry_after`; `503` → проверить
+auth и запустить `freeproxy-doctor`. Клиенты, не знающие поле, могут его
+игнорировать.
 
 | HTTP | `code` | Когда |
 |---:|---|---|

@@ -1,6 +1,32 @@
 # Troubleshooting
 
-## Сначала три проверки
+## Сначала диагностика
+
+```bash
+uv run freeproxy-doctor
+```
+
+Read-only проверка покажет, что именно сломано (`.env`, ключи, auth store,
+CA bundle, провайдеры, шлюз), и подскажет команду для исправления. Для
+машиночитаемого вывода добавьте `--json`, для проверки без сети —
+`--no-network`. Exit code `1` означает хотя бы одну ERROR.
+
+Что именно запущено (шлюз, провайдеры, readiness, лимиты, auth store),
+показывает `uv run freeproxy-status`; добавьте `--json` для скриптов,
+`--no-network` для вывода без обращения к шлюзу и `--strict`, чтобы получить
+exit code `1` при недоступном/неготовом шлюзе. Если `.env` или
+`config/providers.json` не читаются (права доступа, не-UTF-8), статус
+покажет ERROR в секциях `settings` / `config` и продолжит остальные
+проверки. `--base-url` принимает только `http(s)://host[:port]` без
+credentials и пути.
+
+Ответы шлюза на ошибки содержат необязательное поле `error.hint` с готовой
+подсказкой (какой ключ отправить, где смотреть модели, когда повторить,
+какие команды auth/doctor запустить). Если шлюз запускал `freeproxy-up`,
+его PID и лог лежат в `~/.local/state/freeproxy`; `uv run freeproxy-logs`
+показывает хвост, `uv run freeproxy-down` останавливает процесс.
+
+## Дальше три проверки
 
 ```bash
 curl http://127.0.0.1:8080/health
@@ -199,7 +225,20 @@ certificate chain` — в системе нет российского дове�
 GIGA_CA_BUNDLE=/path/to/russian-trusted-ca-bundle.pem
 ```
 
-Перезапустите шлюз. `GIGA_VERIFY_SSL=false` убирает ошибку, но отключает
+Быстрый путь через UX-команды:
+
+```bash
+uv run freeproxy-ca install
+uv run freeproxy-ca check --json
+export GIGA_CA_BUNDLE="$PWD/secrets/certs/giga-ca-bundle.pem"
+```
+
+Затем перезапустите шлюз. `freeproxy-doctor` тоже проверяет, что
+`GIGA_CA_BUNDLE` существует и загружается. Если сертификат на `gu-st.ru`
+снова обновился, повторите `install --force` (старые файлы останутся рядом с
+суффиксом `.bak-YYYYmmdd-HHMMSS`).
+
+`GIGA_VERIFY_SSL=false` убирает ошибку, но отключает
 проверку TLS — не используйте это вне локальной отладки.
 
 ### `GIGA_CA_BUNDLE` не найден
@@ -238,7 +277,6 @@ upstream_rate_limited`. Физлицам доступен один поток �
 Не задан ни `GIGA_AUTH_KEY`, ни пара `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`.
 Chat отвечает `503`, health — `503`. `uv run python scripts/check_upstreams.py`
 показывает строку `native giga` с detail об отсутствующих креденшелах.
-
 ## OpenCode
 
 ### Провайдер не появился
