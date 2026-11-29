@@ -853,3 +853,794 @@ def test_giga_status_ok_when_verification_disabled():
     ok, detail = giga_status(make_settings(giga_auth_key="auth-key", giga_verify_ssl=False))
     assert ok is True
     assert "TLS verification disabled" in detail
+
+
+WEATHER_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Current weather",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+        },
+    },
+}
+
+
+def _tool_app(handler: Any):
+    return create_giga_app(
+        auth_key="auth-key",
+        transport=httpx.MockTransport(handler),
+        clock=lambda: 1000.0,
+        timeout_seconds=5,
+    )
+
+
+def _capture_chat(seen: list[dict[str, Any]], response: httpx.Response | None = None):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/oauth"):
+            return _oauth()
+        seen.append(json.loads(request.content))
+        return response or _chat_ok()
+
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_giga_tools_translate_to_legacy_functions():
+    seen: list[dict[str, Any]] = []
+    app = _tool_app(_capture_chat(seen))
+    try:
+        response = await _post_chat(
+            app,
+            {
+                "model": "GigaChat-3-Ultra",
+                "messages": [{"role": "user", "content": "weather in Moscow?"}],
+                "tools": [WEATHER_TOOL],
+                "tool_choice": "auto",
+            },
+        )
+    finally:
+        await app.state.close()
+
+    assert response.status_code == 200
+    upstream = seen[0]
+    assert "tools" not in upstream
+    assert "tool_choice" not in upstream
+    assert upstream["function_call"] == "auto"
+    assert upstream["functions"] == [
+        {
+            "name": "get_weather",
+            "description": "Current weather",
+            "parameters": WEATHER_TOOL["function"]["parameters"],
+        }
+    ]
+    assert upstream["messages"] == [{"role": "user", "content": "weather in Moscow?"}]
+
+
+@pytest.mark.asyncio
+async def test_giga_forced_tool_choice_becomes_named_function_call():
+    seen: list[dict[str, Any]] = []
+    app = _tool_app(_capture_chat(seen))
+    try:
+        response = await _post_chat(
+            app,
+            {
+                "model": "GigaChat-3-Ultra",
+                "messages": [{"role": "user", "content": "weather"}],
+                "tools": [WEATHER_TOOL],
+                "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+            },
+        )
+    finally:
+        await app.state.close()
+
+    assert response.status_code == 200
+    assert seen[0]["function_call"] == {"name": "get_weather"}
+    assert "tool_choice" not in seen[0]
+
+
+@pytest.mark.asyncio
+async def test_giga_required_tool_choice_maps_to_single_function_or_auto(
+    caplog: pytest.LogCaptureFixture,
+):
+    seen: list[dict[str, Any]] = []
+    app = _tool_app(_capture_chat(seen))
+    try:
+        with caplog.at_level(logging.WARNING, logger="freeproxy.native.giga"):
+            response = await _post_chat(
+                app,
+                {
+                    "model": "GigaChat-3-Ultra",
+                    "messages": [{"role": "user", "content": "weather"}],
+                    "tools": [WEATHER_TOOL],
+                    "tool_choice": "required",
+                },
+            )
+        assert response.status_code == 200
+        assert seen[0]["function_call"] == {"name": "get_weather"}
+
+        seen.clear()
+        second = {
+            "type": "function",
+            "function": {"name": "get_time", "parameters": {"type": "object"}},
+        }
+        with caplog.at_level(logging.WARNING, logger="freeproxy.native.giga"):
+            response = await _post_chat(
+                app,
+                {
+                    "model": "GigaChat-3-Ultra",
+                    "messages": [{"role": "user", "content": "weather"}],
+                    "tools": [WEATHER_TOOL, second],
+                    "tool_choice": "required",
+                },
+            )
+    finally:
+        await app.state.close()
+
+    assert response.status_code == 200
+    assert seen[0]["function_call"] == "auto"
+    assert any("no 'required' mode" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_giga_assistant_tool_calls_and_tool_result_translate():
+    seen: list[dict[str, Any]] = []
+    app = _tool_app(_capture_chat(seen))
+    try:
+        response = await _post_chat(
+            app,
+            {
+                "model": "GigaChat-3-Ultra",
+                "messages": [
+                    {"role": "user", "content": "weather in Moscow?"},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "get_weather",
+                                    "arguments": '{"city": "Москва"}',
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_1",
+                        "content": '{"temp": 20}',
+                    },
+                ],
+            },
+        )
+    finally:
+        await app.state.close()
+
+    assert response.status_code == 200
+    messages = seen[0]["messages"]
+    assert messages[0] == {"role": "user", "content": "weather in Moscow?"}
+    assert messages[1]["function_call"] == {
+        "name": "get_weather",
+        "arguments": {"city": "Москва"},
+    }
+    assert "tool_calls" not in messages[1]
+    assert messages[2] == {
+        "role": "function",
+        "name": "get_weather",
+        "content": '{"temp": 20}',
+    }
+    assert "tool_call_id" not in messages[2]
+
+
+@pytest.mark.asyncio
+async def test_giga_plain_text_tool_result_is_json_encoded():
+    seen: list[dict[str, Any]] = []
+    app = _tool_app(_capture_chat(seen))
+    try:
+        response = await _post_chat(
+            app,
+            {
+                "model": "GigaChat-3-Ultra",
+                "messages": [
+                    {"role": "user", "content": "read code_test"},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "read", "arguments": '{"path": "code_test"}'},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_1",
+                        "content": "# code_test\nhello",
+                    },
+                ],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "read",
+                            "parameters": {"type": "object", "properties": {}},
+                        },
+                    }
+                ],
+            },
+        )
+    finally:
+        await app.state.close()
+
+    assert response.status_code == 200
+    messages = seen[0]["messages"]
+    assert messages[1]["function_call"]["name"] == "read"
+    assert messages[2]["role"] == "function"
+    assert messages[2]["name"] == "read"
+    assert messages[2]["content"] == json.dumps("# code_test\nhello", ensure_ascii=False)
+    assert json.loads(messages[2]["content"]) == "# code_test\nhello"
+    assert "tool_call_id" not in messages[2]
+
+
+@pytest.mark.asyncio
+async def test_giga_valid_json_tool_result_is_forwarded_unchanged():
+    seen: list[dict[str, Any]] = []
+    app = _tool_app(_capture_chat(seen))
+    try:
+        response = await _post_chat(
+            app,
+            {
+                "model": "GigaChat-3-Ultra",
+                "messages": [
+                    {"role": "user", "content": "weather"},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "get_weather", "arguments": '{"city": "MSK"}'},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_1",
+                        "content": '{"temp": 5}',
+                    },
+                ],
+            },
+        )
+    finally:
+        await app.state.close()
+
+    assert response.status_code == 200
+    assert seen[0]["messages"][2]["content"] == '{"temp": 5}'
+
+
+@pytest.mark.asyncio
+async def test_giga_legacy_function_message_plain_text_is_json_encoded():
+    seen: list[dict[str, Any]] = []
+    app = _tool_app(_capture_chat(seen))
+    try:
+        response = await _post_chat(
+            app,
+            {
+                "model": "GigaChat-3-Ultra",
+                "messages": [
+                    {"role": "user", "content": "read code_test"},
+                    {"role": "function", "name": "read", "content": "# code_test\nhello"},
+                ],
+            },
+        )
+    finally:
+        await app.state.close()
+
+    assert response.status_code == 200
+    message = seen[0]["messages"][1]
+    assert message["role"] == "function"
+    assert message["name"] == "read"
+    assert message["content"] == json.dumps("# code_test\nhello", ensure_ascii=False)
+    assert json.loads(message["content"]) == "# code_test\nhello"
+
+
+@pytest.mark.asyncio
+async def test_giga_tool_result_null_content_becomes_empty_json_string():
+    seen: list[dict[str, Any]] = []
+    app = _tool_app(_capture_chat(seen))
+    try:
+        response = await _post_chat(
+            app,
+            {
+                "model": "GigaChat-3-Ultra",
+                "messages": [
+                    {"role": "user", "content": "weather"},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "get_weather", "arguments": "{}"},
+                            }
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": "call_1", "content": None},
+                ],
+            },
+        )
+    finally:
+        await app.state.close()
+
+    assert response.status_code == 200
+    content = seen[0]["messages"][2]["content"]
+    assert content == '""'
+    assert json.loads(content) == ""
+
+
+@pytest.mark.asyncio
+async def test_giga_structured_tool_result_is_serialized():
+    seen: list[dict[str, Any]] = []
+    app = _tool_app(_capture_chat(seen))
+    try:
+        for structured in ({"ok": True, "value": "привет"}, [1, 2, "три"]):
+            seen.clear()
+            response = await _post_chat(
+                app,
+                {
+                    "model": "GigaChat-3-Ultra",
+                    "messages": [
+                        {"role": "user", "content": "run"},
+                        {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "run", "arguments": "{}"},
+                                }
+                            ],
+                        },
+                        {"role": "tool", "tool_call_id": "call_1", "content": structured},
+                    ],
+                },
+            )
+            assert response.status_code == 200
+            content = seen[0]["messages"][2]["content"]
+            assert isinstance(content, str)
+            assert json.loads(content) == structured
+    finally:
+        await app.state.close()
+
+
+@pytest.mark.asyncio
+async def test_giga_function_call_response_becomes_tool_calls():
+    upstream = httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-giga",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "GigaChat-3-Ultra",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "function_call": {
+                            "id": "fc-123",
+                            "name": "get_weather",
+                            "arguments": {"city": "Москва"},
+                        },
+                        "functions_state_id": "state-1",
+                    },
+                    "finish_reason": "function_call",
+                }
+            ],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+        },
+    )
+    app = _tool_app(_capture_chat([], upstream))
+    try:
+        response = await _post_chat(app)
+    finally:
+        await app.state.close()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["id"] == "chatcmpl-giga"
+    assert body["usage"]["total_tokens"] == 5
+    choice = body["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    message = choice["message"]
+    assert "function_call" not in message
+    assert "functions_state_id" not in message
+    [tool_call] = message["tool_calls"]
+    assert tool_call["id"] == "fc-123"
+    assert tool_call["type"] == "function"
+    assert tool_call["function"]["name"] == "get_weather"
+    assert json.loads(tool_call["function"]["arguments"]) == {"city": "Москва"}
+
+
+@pytest.mark.asyncio
+async def test_giga_streaming_function_call_becomes_tool_calls():
+    chunk = {
+        "id": "chunk-1",
+        "choices": [
+            {
+                "index": 0,
+                "delta": {
+                    "content": "",
+                    "role": "assistant",
+                    "function_call": {
+                        "id": "fc-9",
+                        "name": "get_weather",
+                        "arguments": {"city": "Москва"},
+                    },
+                    "functions_state_id": "state-1",
+                },
+                "finish_reason": "function_call",
+            }
+        ],
+    }
+    stream = RecordingStream(
+        [
+            b"data: " + json.dumps(chunk, ensure_ascii=False).encode() + b"\n\n",
+            b"data: [DONE]\n\n",
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/oauth"):
+            return _oauth()
+        return httpx.Response(
+            200,
+            stream=stream,
+            headers={"content-type": "text/event-stream"},
+        )
+
+    app = _tool_app(handler)
+    try:
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://native"
+            ) as client,
+            client.stream(
+                "POST",
+                "/v1/chat/completions",
+                json={
+                    "model": "GigaChat-3-Ultra",
+                    "messages": [{"role": "user", "content": "weather"}],
+                    "tools": [WEATHER_TOOL],
+                    "stream": True,
+                },
+            ) as response,
+        ):
+            body = b"".join([chunk async for chunk in response.aiter_bytes()])
+    finally:
+        await app.state.close()
+
+    assert response.status_code == 200
+    assert b"[DONE]" in body
+    assert b"function_call" not in body
+    assert b"functions_state_id" not in body
+    payloads = [
+        json.loads(line[len("data: ") :])
+        for line in body.splitlines()
+        if line.startswith(b"data: ") and b"[DONE]" not in line
+    ]
+    assert len(payloads) == 1
+    chunk = payloads[0]
+    assert chunk["id"] == "chunk-1"
+    assert chunk["choices"][0]["finish_reason"] == "tool_calls"
+    delta = chunk["choices"][0]["delta"]
+    [tool_call] = delta["tool_calls"]
+    assert tool_call["index"] == 0
+    assert tool_call["id"] == "fc-9"
+    assert tool_call["function"]["name"] == "get_weather"
+    assert json.loads(tool_call["function"]["arguments"]) == {"city": "Москва"}
+    assert stream.closed
+
+
+@pytest.mark.asyncio
+async def test_giga_streaming_function_call_split_across_network_chunks():
+    payload = {
+        "choices": [
+            {
+                "index": 0,
+                "delta": {
+                    "function_call": {
+                        "id": "fc-1",
+                        "name": "get_weather",
+                        "arguments": {"city": "Москва"},
+                    }
+                },
+                "finish_reason": "function_call",
+            }
+        ]
+    }
+    line = b"data: " + json.dumps(payload, ensure_ascii=False).encode() + b"\n\n"
+    split = len(line) // 2
+    stream = RecordingStream([line[:split], line[split:], b"data: [DONE]\n\n"])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/oauth"):
+            return _oauth()
+        return httpx.Response(200, stream=stream, headers={"content-type": "text/event-stream"})
+
+    app = _tool_app(handler)
+    try:
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://native"
+            ) as client,
+            client.stream(
+                "POST",
+                "/v1/chat/completions",
+                json={
+                    "model": "GigaChat-3-Ultra",
+                    "messages": [{"role": "user", "content": "weather"}],
+                    "stream": True,
+                },
+            ) as response,
+        ):
+            body = b"".join([chunk async for chunk in response.aiter_bytes()])
+    finally:
+        await app.state.close()
+
+    assert response.status_code == 200
+    assert b'"tool_calls"' in body
+    assert b'"finish_reason":"tool_calls"' in body
+    assert b"[DONE]" in body
+
+
+@pytest.mark.asyncio
+async def test_giga_request_without_tools_is_forwarded_unchanged():
+    seen: list[dict[str, Any]] = []
+    payload = {
+        "model": "GigaChat-3-Ultra",
+        "messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "привет"},
+        ],
+        "temperature": 0.2,
+    }
+    original = json.loads(json.dumps(payload))
+    app = _tool_app(_capture_chat(seen))
+    try:
+        response = await _post_chat(app, payload)
+    finally:
+        await app.state.close()
+
+    assert response.status_code == 200
+    assert seen[0] == original
+    assert payload == original
+
+
+@pytest.mark.asyncio
+async def test_giga_empty_tools_are_not_forwarded():
+    seen: list[dict[str, Any]] = []
+    app = _tool_app(_capture_chat(seen))
+    try:
+        response = await _post_chat(
+            app,
+            {
+                "model": "GigaChat-3-Ultra",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [],
+            },
+        )
+    finally:
+        await app.state.close()
+
+    assert response.status_code == 200
+    upstream = seen[0]
+    assert "tools" not in upstream
+    assert "functions" not in upstream
+    assert upstream["messages"] == [{"role": "user", "content": "hi"}]
+
+
+@pytest.mark.asyncio
+async def test_giga_invalid_tools_are_filtered_and_dropped_when_empty():
+    seen: list[dict[str, Any]] = []
+    app = _tool_app(_capture_chat(seen))
+    try:
+        response = await _post_chat(
+            app,
+            {
+                "model": "GigaChat-3-Ultra",
+                "messages": [{"role": "user", "content": "weather"}],
+                "tools": [
+                    "not-a-dict",
+                    {"type": "function"},
+                    {"type": "function", "function": {"name": ""}},
+                    WEATHER_TOOL,
+                ],
+            },
+        )
+        assert response.status_code == 200
+        assert [item["name"] for item in seen[0]["functions"]] == ["get_weather"]
+        assert "tools" not in seen[0]
+
+        seen.clear()
+        response = await _post_chat(
+            app,
+            {
+                "model": "GigaChat-3-Ultra",
+                "messages": [{"role": "user", "content": "weather"}],
+                "tools": [{"type": "function"}, {"type": "function", "function": {}}],
+            },
+        )
+    finally:
+        await app.state.close()
+
+    assert response.status_code == 200
+    assert "tools" not in seen[0]
+    assert "functions" not in seen[0]
+
+
+@pytest.mark.asyncio
+async def test_giga_empty_assistant_tool_calls_are_removed():
+    seen: list[dict[str, Any]] = []
+    app = _tool_app(_capture_chat(seen))
+    try:
+        response = await _post_chat(
+            app,
+            {
+                "model": "GigaChat-3-Ultra",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "partial", "tool_calls": []},
+                ],
+            },
+        )
+    finally:
+        await app.state.close()
+
+    assert response.status_code == 200
+    assistant = seen[0]["messages"][1]
+    assert assistant == {"role": "assistant", "content": "partial"}
+    assert "tool_calls" not in assistant
+    assert "function_call" not in assistant
+
+
+@pytest.mark.asyncio
+async def test_giga_nameless_function_call_response_is_502():
+    upstream = httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-giga",
+            "object": "chat.completion",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "function_call": {"arguments": {"city": "Moscow"}},
+                        "functions_state_id": "state-1",
+                    },
+                    "finish_reason": "function_call",
+                }
+            ],
+        },
+    )
+    app = _tool_app(_capture_chat([], upstream))
+    try:
+        response = await _post_chat(app)
+    finally:
+        await app.state.close()
+
+    assert response.status_code == 502
+    error = response.json()["error"]
+    assert error["code"] == "upstream_error"
+    assert "function_call without a name" in error["message"]
+    assert "functions_state_id" not in response.text
+    assert "tool_calls" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_giga_multiple_and_malformed_tool_calls_are_safe(
+    caplog: pytest.LogCaptureFixture,
+):
+    seen: list[dict[str, Any]] = []
+    app = _tool_app(_capture_chat(seen))
+    messages = [
+        {"role": "user", "content": "weather"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_a",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "not-json"},
+                },
+                {
+                    "id": "call_b",
+                    "type": "function",
+                    "function": {"name": "get_time", "arguments": '{"tz": "MSK"}'},
+                },
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_a", "content": "20C"},
+        {"role": "tool", "tool_call_id": "call_unknown", "content": "??"},
+    ]
+    try:
+        with caplog.at_level(logging.WARNING, logger="freeproxy.native.giga"):
+            response = await _post_chat(
+                app,
+                {
+                    "model": "GigaChat-3-Ultra",
+                    "messages": messages,
+                    "tools": [WEATHER_TOOL],
+                },
+            )
+    finally:
+        await app.state.close()
+
+    assert response.status_code == 200
+    upstream_messages = seen[0]["messages"]
+    assert upstream_messages[1]["function_call"] == {
+        "name": "get_weather",
+        "arguments": "not-json",
+    }
+    assert upstream_messages[2]["role"] == "function"
+    assert upstream_messages[2]["name"] == "get_weather"
+    assert "name" not in upstream_messages[3]
+    assert "tool_call_id" not in upstream_messages[3]
+    warnings = [record.getMessage() for record in caplog.records]
+    assert any("one call per assistant message" in message for message in warnings)
+    assert any("not valid JSON" in message for message in warnings)
+    assert any("no resolvable function name" in message for message in warnings)
+
+
+@pytest.mark.asyncio
+async def test_giga_function_call_response_malformed_arguments_pass_through():
+    def upstream(arguments: Any) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-giga",
+                "object": "chat.completion",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "function_call": {"name": "get_weather", "arguments": arguments},
+                        },
+                        "finish_reason": "function_call",
+                    }
+                ],
+            },
+        )
+
+    for raw, expected in [
+        ("not-json", "not-json"),
+        ('{"city": "Москва"}', {"city": "Москва"}),
+    ]:
+        app = _tool_app(_capture_chat([], upstream(raw)))
+        try:
+            response = await _post_chat(app)
+        finally:
+            await app.state.close()
+        arguments = response.json()["choices"][0]["message"]["tool_calls"][0]["function"][
+            "arguments"
+        ]
+        if isinstance(expected, dict):
+            assert json.loads(arguments) == expected
+        else:
+            assert arguments == expected

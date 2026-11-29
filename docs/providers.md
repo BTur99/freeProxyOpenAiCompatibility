@@ -160,14 +160,78 @@ OpenAI-совместимым API. Запрос и SSE-поток пересыл
 ### Chat
 
 - `POST https://api.giga.chat/v1/chat/completions` (`GIGA_BASE_URL` +
-  `/chat/completions`). Тело клиента пересылается как есть: `tools`,
-  `tool_calls`, `reasoning_content` и usage не переписываются.
-- `stream: true` — SSE проходит насквозь; при сетевой ошибке в середине потока
-  клиент получает OpenAI-shaped error event и `[DONE]`.
+  `/chat/completions`). Запросы без tool-полей пересылаются как есть; `tools`
+  и `tool_calls` транслируются в legacy `functions` (см. ниже).
+  `reasoning_content` и usage не переписываются.
+- `stream: true` — SSE проходит насквозь, кроме чанков с legacy
+  `function_call`, которые переводятся в OpenAI `tool_calls`; при сетевой
+  ошибке в середине потока клиент получает OpenAI-shaped error event и
+  `[DONE]`.
 - Модели: `GigaChat-3-Ultra`, `GigaChat-3-Pro`, `GigaChat-3-Lightning`,
   `GigaChat-2-Max`, `GigaChat-2-Pro`, `GigaChat-2`. Неизвестное имя уходит
   upstream как есть; `/v1/models` отдаёт этот статический список (discovery
   возвращает его же).
+
+### Tools → legacy functions
+
+OpenAI-совместимый endpoint GigaChat **не** понимает `tools`: в ответ приходит
+XML-текст с `finish_reason="stop"`, а не `tool_calls`. Legacy-поля `functions` и
+`function_call` работают и структурированы, поэтому адаптер переводит их в обе
+стороны.
+
+Запрос:
+
+- непустой `tools` разворачивается в `functions` (`name`, `description`,
+  `parameters`), `tools` удаляется;
+- невалидные tool-записи (не объект, нет `function.name`) отбрасываются; если
+  после фильтрации функций не осталось, `tools` и `functions` удаляются —
+  пустой массив `functions` наверх не уходит (GigaChat его не принимает);
+  пустой `tools: []` ведёт себя так же;
+- `tool_choice` → `function_call`: `"auto"`/`"none"` без изменений,
+  `{"type":"function","function":{"name":X}}` → `{"name":X}`,
+  `"required"` → `{"name":X}` при единственной функции, иначе `"auto"` +
+  warning (в legacy API нет режима «обязательно»);
+- assistant `tool_calls` → legacy `function_call`: `arguments` парсится из
+  JSON-строки в объект, `tool_call_id` запоминается для связи с результатом;
+- пустой `tool_calls: []` считается отсутствующим: поле удаляется, `content`
+  сохраняется как есть, `function_call` не добавляется;
+- `role:"tool"` → `role:"function"`; `name` восстанавливается по
+  `tool_call_id` из предыдущего assistant-сообщения, `tool_call_id` удаляется;
+  если имя не найдено — warning, сообщение уходит без `name`;
+- GigaChat требует, чтобы `content` у `role:"function"` был валидным JSON
+  (`422 INVALID_PARAMS: invalid function result` иначе): не-JSON текст
+  оборачивается в JSON-строку (`"# code_test"`), уже валидный JSON
+  (`{"temp": 5}`) уходит как есть, `null` → `""`, dict/list сериализуются,
+  `content` никогда не удаляется;
+- legacy `function`-сообщения получают такой же JSON-`content`; остальные роли
+  не меняются; запросы без `tools`/`tool_choice`/tool-сообщений уходят
+  байт-в-байт как есть.
+
+Ответ:
+
+- `message.function_call` → `message.tool_calls` (`id`, `type:"function"`,
+  `name`, `arguments` как JSON-строка), `finish_reason:"tool_calls"`;
+  `function_call` и `functions_state_id` удаляются;
+- `function_call` без `name` не транслируется: возвращается
+  `502 upstream_error` («GigaChat returned a function_call without a name»),
+  потому что OpenAI-клиент не может использовать legacy-форму;
+- в SSE чанк с `delta.function_call` → `delta.tool_calls` (`index: 0`) с тем же
+  `finish_reason:"tool_calls"`; остальные чанки, `[DONE]` и SSE-рамки
+  сохраняются, не-JSON `data:` строки проходят без изменений. Если `name` нет,
+  заголовки потока уже отправлены, поэтому чанк остаётся legacy-формой с
+  warning в лог (502 в этот момент вернуть нельзя).
+
+Ограничения трансляции:
+
+- legacy API принимает **один** вызов на assistant-сообщение: при нескольких
+  отправляется первый, остальные отбрасываются с warning;
+- `"required"` приближается через `{"name":X}`/`"auto"`, а не отдельным
+  режимом;
+- GigaChat отдаёт function_call одним чанком; фрагментированные стриминговые
+  `tool_calls` не поддерживаются;
+- `functions_state_id` не пробрасывается клиенту — он нужен только upstream;
+- `arguments`, который не парсится как JSON, передаётся строкой как есть
+  (warning в лог).
 
 ### Потоки и лимиты
 

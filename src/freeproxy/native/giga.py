@@ -1,8 +1,11 @@
 """Native GigaChat (Sber) provider.
 
-GigaChat exposes an OpenAI-compatible chat endpoint, so the proxy forwards the
-request body unchanged and passes SSE through without parsing it. The only
-provider-specific work is OAuth token management and error mapping.
+GigaChat exposes an OpenAI-compatible chat endpoint, but it does not implement
+OpenAI ``tools``. The adapter translates ``tools``/``tool_choice`` to GigaChat's
+legacy ``functions``/``function_call`` request fields and translates legacy
+``function_call`` responses back to OpenAI ``tool_calls``. Requests without
+tool fields are forwarded unchanged. OAuth token management and error mapping
+stay provider-specific.
 """
 
 from __future__ import annotations
@@ -130,6 +133,347 @@ def _upstream_message(
     detail = _short_error_detail(response, body, secrets)
     message = f"GigaChat upstream error (HTTP {status})"
     return f"{message}: {detail}" if detail else message
+
+
+def _request_arguments(arguments: Any) -> Any:
+    """OpenAI sends tool arguments as a JSON string; legacy functions wants an object."""
+    if isinstance(arguments, str):
+        try:
+            return json.loads(arguments)
+        except ValueError:
+            logger.warning(
+                "native GigaChat: tool call arguments are not valid JSON; forwarding the raw string"
+            )
+            return arguments
+    return arguments if arguments is not None else {}
+
+
+def _response_arguments(arguments: Any) -> str:
+    """Render legacy function_call arguments as an OpenAI JSON string."""
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            # Documented fallback: forward the upstream string as-is.
+            return arguments
+    if arguments is None:
+        return "{}"
+    return json.dumps(arguments, ensure_ascii=False)
+
+
+def _function_content(content: Any) -> str:
+    """GigaChat requires ``function`` message content to be a valid JSON string.
+
+    OpenAI tool output is free-form text, so plain text is encoded as a JSON
+    string; content that already parses as JSON is forwarded unchanged.
+    """
+    if content is None:
+        return json.dumps("", ensure_ascii=False)
+    if isinstance(content, str):
+        try:
+            json.loads(content)
+        except ValueError:
+            return json.dumps(content, ensure_ascii=False)
+        return content
+    return json.dumps(content, ensure_ascii=False, default=str)
+
+
+def _legacy_function_definitions(tools: list[Any]) -> list[dict[str, Any]]:
+    functions: list[dict[str, Any]] = []
+    for tool in tools:
+        function = tool.get("function") if isinstance(tool, dict) else None
+        if not isinstance(function, dict):
+            continue
+        name = function.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        parameters = function.get("parameters")
+        if not isinstance(parameters, dict):
+            parameters = {"type": "object", "properties": {}}
+        description = function.get("description")
+        functions.append(
+            {
+                "name": name,
+                "description": description if isinstance(description, str) else "",
+                "parameters": parameters,
+            }
+        )
+    return functions
+
+
+def _translate_tool_choice(choice: Any, functions: list[Any]) -> Any:
+    """Map OpenAI tool_choice to GigaChat legacy function_call."""
+    if isinstance(choice, str) and choice in {"auto", "none"}:
+        return choice
+    if isinstance(choice, dict):
+        function = choice.get("function")
+        name = function.get("name") if isinstance(function, dict) else None
+        if isinstance(name, str) and name:
+            return {"name": name}
+        logger.warning("native GigaChat: tool_choice has no function name; dropping function_call")
+        return None
+    if choice == "required":
+        names = [
+            function["name"]
+            for function in functions
+            if isinstance(function, dict) and isinstance(function.get("name"), str)
+        ]
+        if len(names) == 1:
+            return {"name": names[0]}
+        logger.warning(
+            "native GigaChat: legacy functions have no 'required' mode; using 'auto' instead"
+        )
+        return "auto"
+    logger.warning("native GigaChat: unsupported tool_choice dropped")
+    return None
+
+
+def _translate_assistant_tool_calls(
+    message: dict[str, Any],
+    resolved_names: dict[str, str],
+) -> dict[str, Any]:
+    calls = [call for call in message.get("tool_calls", []) if isinstance(call, dict)]
+    if not calls:
+        # An empty tool_calls list means "no tool calls"; drop the field instead
+        # of forwarding an invalid/legacy shape and keep content untouched.
+        return {
+            key: value
+            for key, value in message.items()
+            if key not in {"tool_calls", "tool_call_id"}
+        }
+    if len(calls) > 1:
+        logger.warning(
+            "native GigaChat: legacy functions support one call per assistant "
+            "message; sending the first of %d",
+            len(calls),
+        )
+    first = calls[0] if calls else {}
+    function = first.get("function") if isinstance(first.get("function"), dict) else {}
+    name = function.get("name")
+    if not isinstance(name, str) or not name:
+        logger.warning("native GigaChat: assistant tool call has no function name; dropping it")
+        name = None
+    else:
+        call_id = first.get("id")
+        if isinstance(call_id, str) and call_id:
+            resolved_names[call_id] = name
+
+    translated = {
+        key: value for key, value in message.items() if key not in {"tool_calls", "tool_call_id"}
+    }
+    if name is not None:
+        translated["function_call"] = {
+            "name": name,
+            "arguments": _request_arguments(function.get("arguments")),
+        }
+    return translated
+
+
+def _translate_tool_message(
+    message: dict[str, Any],
+    resolved_names: dict[str, str],
+) -> dict[str, Any]:
+    translated = {key: value for key, value in message.items() if key != "tool_call_id"}
+    translated["role"] = "function"
+    translated["content"] = _function_content(message.get("content"))
+    current_name = message.get("name")
+    if not isinstance(current_name, str) or not current_name:
+        tool_call_id = message.get("tool_call_id")
+        resolved = resolved_names.get(tool_call_id) if isinstance(tool_call_id, str) else None
+        if resolved is not None:
+            translated["name"] = resolved
+        else:
+            translated.pop("name", None)
+            logger.warning(
+                "native GigaChat: tool result has no resolvable function name; "
+                "sending role=function without a name"
+            )
+    return translated
+
+
+def _translate_function_message(message: dict[str, Any]) -> dict[str, Any]:
+    """Normalize legacy ``role:"function"`` content to valid JSON without mutation."""
+    translated = dict(message)
+    translated["content"] = _function_content(message.get("content"))
+    return translated
+
+
+def _translate_messages(messages: list[Any]) -> list[Any]:
+    resolved_names: dict[str, str] = {}
+    translated: list[Any] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            translated.append(message)
+            continue
+        role = message.get("role")
+        if role == "assistant" and isinstance(message.get("tool_calls"), list):
+            translated.append(_translate_assistant_tool_calls(message, resolved_names))
+        elif role == "tool":
+            translated.append(_translate_tool_message(message, resolved_names))
+        elif role == "function":
+            translated.append(_translate_function_message(message))
+        elif "tool_call_id" in message:
+            translated.append(
+                {key: value for key, value in message.items() if key != "tool_call_id"}
+            )
+        else:
+            translated.append(message)
+    return translated
+
+
+def translate_request(payload: dict[str, Any]) -> dict[str, Any]:
+    """Translate OpenAI tools to GigaChat legacy functions.
+
+    Returns the original object when there is nothing to translate so tool-free
+    requests keep a byte-identical body. An empty or fully invalid ``tools``
+    list is dropped instead of producing an empty GigaChat ``functions`` array.
+    """
+    tools = payload.get("tools")
+    has_tools_key = "tools" in payload
+    has_tools = isinstance(tools, list) and bool(tools)
+    has_tool_choice = "tool_choice" in payload
+    messages = payload.get("messages")
+    needs_messages = isinstance(messages, list) and any(
+        isinstance(message, dict)
+        and (
+            isinstance(message.get("tool_calls"), list)
+            or message.get("role") in {"tool", "function"}
+            or "tool_call_id" in message
+        )
+        for message in messages
+    )
+    if not has_tools_key and not has_tool_choice and not needs_messages:
+        return payload
+
+    body = {key: value for key, value in payload.items() if key != "tools"}
+    functions = body.get("functions")
+    if not isinstance(functions, list):
+        functions = []
+    if has_tools and not functions:
+        functions = _legacy_function_definitions(tools)
+        if functions:
+            body["functions"] = functions
+    if not functions:
+        body.pop("functions", None)
+
+    if has_tool_choice and "function_call" not in body:
+        function_call = _translate_tool_choice(body.get("tool_choice"), functions)
+        if function_call is not None:
+            body["function_call"] = function_call
+    body.pop("tool_choice", None)
+
+    if isinstance(messages, list):
+        body["messages"] = _translate_messages(messages)
+    return body
+
+
+def translate_response(data: dict[str, Any]) -> dict[str, Any]:
+    """Convert GigaChat legacy function_call responses to OpenAI tool_calls."""
+    choices = data.get("choices")
+    if not isinstance(choices, list):
+        return data
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            continue
+        function_call = message.get("function_call")
+        if not isinstance(function_call, dict):
+            continue
+        name = function_call.get("name")
+        if not isinstance(name, str) or not name:
+            # OpenAI clients cannot consume a nameless legacy function_call, so
+            # fail closed instead of leaking the legacy shape.
+            raise NativeError(
+                502,
+                "GigaChat returned a function_call without a name",
+                "upstream_error",
+            )
+        call_id = function_call.get("id")
+        if not isinstance(call_id, str) or not call_id:
+            call_id = f"call_{uuid.uuid4().hex}"
+        message["tool_calls"] = [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": _response_arguments(function_call.get("arguments")),
+                },
+            }
+        ]
+        choice["finish_reason"] = "tool_calls"
+        message.pop("function_call", None)
+        message.pop("functions_state_id", None)
+        choice.pop("functions_state_id", None)
+    return data
+
+
+def translate_stream_chunk(data: dict[str, Any]) -> bool:
+    """Translate a legacy function_call delta in place; return whether it changed."""
+    choices = data.get("choices")
+    if not isinstance(choices, list):
+        return False
+    changed = False
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        delta = choice.get("delta")
+        if not isinstance(delta, dict):
+            continue
+        function_call = delta.get("function_call")
+        if not isinstance(function_call, dict):
+            continue
+        name = function_call.get("name")
+        if not isinstance(name, str) or not name:
+            logger.warning(
+                "native GigaChat: streaming function_call has no name; leaving the chunk unchanged"
+            )
+            continue
+        call_id = function_call.get("id")
+        if not isinstance(call_id, str) or not call_id:
+            call_id = f"call_{uuid.uuid4().hex}"
+        delta["tool_calls"] = [
+            {
+                "index": 0,
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": _response_arguments(function_call.get("arguments")),
+                },
+            }
+        ]
+        choice["finish_reason"] = "tool_calls"
+        delta.pop("function_call", None)
+        delta.pop("functions_state_id", None)
+        choice.pop("functions_state_id", None)
+        changed = True
+    return changed
+
+
+def _translate_sse_line(line: bytes) -> bytes:
+    """Translate one complete SSE line, preserving framing and line endings."""
+    core = line
+    ending = b""
+    if core.endswith(b"\n"):
+        core, ending = core[:-1], b"\n"
+    if core.endswith(b"\r"):
+        core, ending = core[:-1], b"\r" + ending
+    if not core.startswith(b"data:"):
+        return line
+    raw = core[5:].strip()
+    if not raw or raw == b"[DONE]":
+        return line
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return line
+    if not isinstance(data, dict) or not translate_stream_chunk(data):
+        return line
+    encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+    return b"data: " + encoded + ending
 
 
 class GigaTokenManager:
@@ -430,6 +774,7 @@ class GigaService:
         raise NativeError(status, message, "upstream_error", retry_after=retry_after)
 
     async def chat(self, payload: dict[str, Any]) -> dict[str, Any]:
+        payload = translate_request(payload)
         response = await self._send(payload, stream=False)
         if response.status_code >= 400:
             await self._raise_for_error(response)
@@ -451,18 +796,26 @@ class GigaService:
                 "GigaChat returned an unexpected JSON value",
                 "upstream_error",
             )
-        return data
+        return translate_response(data)
 
     async def open_stream(self, payload: dict[str, Any]) -> GigaCompletion:
+        payload = translate_request(payload)
         response = await self._send(payload, stream=True)
         if response.status_code >= 400:
             await self._raise_for_error(response)
         return GigaCompletion(response)
 
     async def stream_chat(self, completion: GigaCompletion) -> AsyncIterator[bytes]:
+        buffer = b""
         try:
             async for chunk in completion.chunks():
-                yield chunk
+                buffer += chunk
+                while (index := buffer.find(b"\n")) >= 0:
+                    line = buffer[: index + 1]
+                    buffer = buffer[index + 1 :]
+                    yield _translate_sse_line(line)
+            if buffer:
+                yield _translate_sse_line(buffer)
         except httpx.HTTPError as exc:
             logger.warning("native GigaChat stream error: %s", type(exc).__name__)
             yield openai_error_event(
