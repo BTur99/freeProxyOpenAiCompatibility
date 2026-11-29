@@ -1,6 +1,7 @@
 """Check native provider token stores and external HTTP provider health.
 
-Native providers are checked through the auth store; external providers are
+Web-chat native providers are checked through the auth store; GigaChat is
+checked through its OAuth environment credentials; external providers are
 probed over HTTP.
 
 Usage:
@@ -22,6 +23,25 @@ from freeproxy.config import Settings, load_proxy_config
 from freeproxy.providers.http import build_auth_headers
 
 
+def giga_status(settings: Settings) -> tuple[bool, str]:
+    """Return (healthy, detail) for the native GigaChat provider."""
+    has_key = bool(settings.giga_auth_key.get_secret_value().strip())
+    has_pair = bool(
+        settings.giga_client_id.get_secret_value().strip()
+        and settings.giga_client_secret.get_secret_value().strip()
+    )
+    ok = has_key or has_pair
+    detail = "credentials configured" if ok else "GIGA_AUTH_KEY or GIGA_CLIENT_ID/SECRET missing"
+    if ok and settings.giga_verify_ssl:
+        bundle = settings.giga_ca_bundle
+        if bundle is None or not Path(bundle).is_file():
+            ok = False
+            detail += "; GIGA_CA_BUNDLE unset or missing (TLS verification will fail)"
+    elif ok:
+        detail += "; TLS verification disabled"
+    return ok, detail
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Probe configured providers")
     parser.add_argument("--config", default="config/providers.json")
@@ -38,6 +58,11 @@ def main() -> None:
                 print(f"SKIP {provider.id}: disabled")
                 continue
             if provider.native:
+                if provider.native == "giga":
+                    ok, detail = giga_status(settings)
+                    print(f"{'OK  ' if ok else 'FAIL'} {provider.id}: native giga ({detail})")
+                    healthy += int(ok)
+                    continue
                 data = auth.provider(provider.native) or {}
                 ok = bool(data.get("token") or data.get("zai_token"))
                 expires_at = data.get("expires_at")

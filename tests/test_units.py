@@ -90,11 +90,13 @@ def test_default_provider_config_is_native_and_valid():
             "glm",
             "qwen",
             "deepseek",
+            "giga",
         }
         assert {provider.native for provider in config.providers} == {
             "glm",
             "qwen",
             "deepseek",
+            "giga",
         }
         assert all(provider.base_url.endswith(".native") for provider in config.providers)
         assert set(config.aliases) == {

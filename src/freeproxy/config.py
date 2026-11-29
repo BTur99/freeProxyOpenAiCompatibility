@@ -24,6 +24,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from .errors import ConfigurationError
 
 DEFAULT_AUTH_STORE_PATH = Path("secrets/tokens.json")
+DEFAULT_GIGA_SCOPE = "GIGACHAT_API_PERS"
+DEFAULT_GIGA_MODEL = "GigaChat-3-Ultra"
+DEFAULT_GIGA_BASE_URL = "https://api.giga.chat/v1"
+DEFAULT_GIGA_TOKEN_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
 # The auth CLI documented `FP_AUTH_STORE` while `Settings.auth_store_path`
 # auto-mapped to `FP_AUTH_STORE_PATH`, so the gateway and `freeproxy-auth`
 # could read different stores. Both names are accepted everywhere; the
@@ -91,7 +95,7 @@ class ProviderConfig(BaseModel):
     supports_tools: bool = True
     inject_max_tokens: bool = True
     auth_required: bool = True
-    native: Literal["deepseek", "qwen", "glm"] | None = None
+    native: Literal["deepseek", "qwen", "glm", "giga"] | None = None
 
     @field_validator("base_url")
     @classmethod
@@ -303,6 +307,56 @@ class Settings(BaseSettings):
     # Optional harvested GLM device-token database. Empty/unset means "fall
     # back to the built-in candidate paths" in the captcha solver.
     glm_tokens_db: Path | None = None
+
+    # GigaChat (Sber) uses its own GIGA_* environment namespace rather than
+    # the FP_ prefix; both spellings are accepted for compatibility.
+    giga_auth_key: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices("GIGA_AUTH_KEY", "FP_GIGA_AUTH_KEY"),
+    )
+    giga_client_id: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices("GIGA_CLIENT_ID", "FP_GIGA_CLIENT_ID"),
+    )
+    giga_client_secret: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices("GIGA_CLIENT_SECRET", "FP_GIGA_CLIENT_SECRET"),
+    )
+    giga_scope: str = Field(
+        default=DEFAULT_GIGA_SCOPE,
+        min_length=1,
+        max_length=64,
+        validation_alias=AliasChoices("GIGA_SCOPE", "FP_GIGA_SCOPE"),
+    )
+    giga_model: str = Field(
+        default=DEFAULT_GIGA_MODEL,
+        min_length=1,
+        max_length=200,
+        validation_alias=AliasChoices("GIGA_MODEL", "FP_GIGA_MODEL"),
+    )
+    giga_base_url: str = Field(
+        default=DEFAULT_GIGA_BASE_URL,
+        validation_alias=AliasChoices("GIGA_BASE_URL", "FP_GIGA_BASE_URL"),
+    )
+    giga_token_url: str = Field(
+        default=DEFAULT_GIGA_TOKEN_URL,
+        validation_alias=AliasChoices("GIGA_TOKEN_URL", "FP_GIGA_TOKEN_URL"),
+    )
+    giga_ca_bundle: Path | None = Field(
+        default=None,
+        validation_alias=AliasChoices("GIGA_CA_BUNDLE", "FP_GIGA_CA_BUNDLE"),
+    )
+    giga_verify_ssl: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("GIGA_VERIFY_SSL", "FP_GIGA_VERIFY_SSL"),
+    )
+    giga_timeout_seconds: float = Field(
+        default=120.0,
+        gt=0,
+        le=1800,
+        validation_alias=AliasChoices("GIGA_TIMEOUT_SECONDS", "FP_GIGA_TIMEOUT_SECONDS"),
+    )
+
     default_alias: str = "auto"
     strict_models: bool = False
 
@@ -346,6 +400,79 @@ class Settings(BaseSettings):
             stripped = value.strip()
             return Path(stripped) if stripped else None
         return value
+
+    @field_validator("giga_ca_bundle", mode="before")
+    @classmethod
+    def _blank_giga_ca_bundle(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return Path(stripped) if stripped else None
+        return value
+
+    @field_validator(
+        "giga_auth_key",
+        "giga_client_id",
+        "giga_client_secret",
+        mode="before",
+    )
+    @classmethod
+    def _strip_giga_secret(cls, value: object) -> object:
+        if value is None:
+            return ""
+        return str(value).strip()
+
+    @field_validator("giga_scope", mode="before")
+    @classmethod
+    def _blank_giga_scope(cls, value: object) -> object:
+        text = "" if value is None else str(value).strip()
+        return text or DEFAULT_GIGA_SCOPE
+
+    @field_validator("giga_model", mode="before")
+    @classmethod
+    def _blank_giga_model(cls, value: object) -> object:
+        text = "" if value is None else str(value).strip()
+        return text or DEFAULT_GIGA_MODEL
+
+    @field_validator("giga_base_url", mode="before")
+    @classmethod
+    def _blank_giga_base_url(cls, value: object) -> object:
+        text = "" if value is None else str(value).strip()
+        return (text or DEFAULT_GIGA_BASE_URL).rstrip("/")
+
+    @field_validator("giga_token_url", mode="before")
+    @classmethod
+    def _blank_giga_token_url(cls, value: object) -> object:
+        text = "" if value is None else str(value).strip()
+        return text or DEFAULT_GIGA_TOKEN_URL
+
+    @field_validator("giga_base_url", "giga_token_url")
+    @classmethod
+    def _validate_giga_url(cls, value: str) -> str:
+        value = value.strip().rstrip("/")
+        parts = urlsplit(value)
+        if parts.scheme not in {"http", "https"} or not parts.netloc:
+            raise ValueError("GigaChat URLs must be absolute http(s) URLs")
+        if parts.username or parts.password:
+            raise ValueError("GigaChat URLs must not contain credentials")
+        if parts.query or parts.fragment:
+            raise ValueError("GigaChat URLs must not contain a query or fragment")
+        return value
+
+    @field_validator("giga_verify_ssl", mode="before")
+    @classmethod
+    def _normalize_giga_verify_ssl(cls, value: object) -> object:
+        if isinstance(value, bool):
+            return value
+        if value is None:
+            return True
+        text = str(value).strip().lower()
+        if not text:
+            return True
+        if text in {"1", "true", "yes"}:
+            return True
+        if text in {"0", "false", "no"}:
+            return False
+        raise ValueError("GIGA_VERIFY_SSL must be one of true/false/1/0/yes/no")
 
     @field_validator("default_alias")
     @classmethod
