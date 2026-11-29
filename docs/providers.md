@@ -1,6 +1,6 @@
 # Провайдеры
 
-Все три провайдера работают **внутри `uv run freeproxy`**. Отдельные bridge'и,
+Все провайдеры работают **внутри `uv run freeproxy`**. Отдельные bridge'и,
 Node.js и Go в runtime не нужны.
 
 | Провайдер | Транспорт | Порт | Что требуется |
@@ -8,6 +8,7 @@ Node.js и Go в runtime не нужны.
 | GLM / Z.AI | прямой HTTP + подпись + Aliyun captcha | — | `freeproxy-auth login glm`, при risk-отказе — `tokens.sqlite` |
 | Qwen Chat | встроенный Playwright-сеанс | — | Chrome/Chromium и `freeproxy-auth login qwen` |
 | DeepSeek Web | прямой HTTP + PoW (`wasmtime`) | — | `freeproxy-auth login deepseek` |
+| GigaChat (Sber) | прямой HTTP + OAuth, OpenAI-compatible | — | `GIGA_AUTH_KEY` или `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`, `GIGA_CA_BUNDLE` |
 
 ## Быстрый старт
 
@@ -136,6 +137,100 @@ discovery.
 `deepseek-v4.1-flash`, `deepseek-reasoner`, `deepseek-r1`,
 `deepseek-chat-search` и search/expert-варианты.
 
+## GigaChat (Sber)
+
+`src/freeproxy/native/giga.py` — единственный провайдер с официальным
+OpenAI-совместимым API. Запрос и SSE-поток пересылаются без разбора; адаптер
+отвечает только за OAuth-токен и маппинг ошибок. Браузерный вход не нужен:
+креденшелы задаются в окружении.
+
+### OAuth
+
+- `POST https://ngw.devices.sberbank.ru:9443/api/v2/oauth` (переопределяется
+  `GIGA_TOKEN_URL`), заголовок `RqUID` — новый UUID на каждый запрос.
+- Авторизация: `Authorization: Bearer <GIGA_AUTH_KEY>` (ключ из консоли
+  GigaChat) **или** `Authorization: Basic base64(<GIGA_CLIENT_ID>:<GIGA_CLIENT_SECRET>)`.
+- Тело: `scope=<GIGA_SCOPE>` (`GIGACHAT_API_PERS`, `GIGACHAT_API_B2B` или
+  `GIGACHAT_API_CORP`).
+- Токен живёт ~30 минут (`expires_at` приходит в миллисекундах epoch). Адаптер
+  обновляет его за 60 секунд до истечения, а после `401` от chat endpoint —
+  один раз принудительно обновляет и повторяет запрос. Обновления
+  сериализованы, поэтому параллельные запросы делят один токен.
+
+### Chat
+
+- `POST https://api.giga.chat/v1/chat/completions` (`GIGA_BASE_URL` +
+  `/chat/completions`). Тело клиента пересылается как есть: `tools`,
+  `tool_calls`, `reasoning_content` и usage не переписываются.
+- `stream: true` — SSE проходит насквозь; при сетевой ошибке в середине потока
+  клиент получает OpenAI-shaped error event и `[DONE]`.
+- Модели: `GigaChat-3-Ultra`, `GigaChat-3-Pro`, `GigaChat-3-Lightning`,
+  `GigaChat-2-Max`, `GigaChat-2-Pro`, `GigaChat-2`. Неизвестное имя уходит
+  upstream как есть; `/v1/models` отдаёт этот статический список (discovery
+  возвращает его же).
+
+### TLS и CA bundle
+
+GigaChat использует цепочку российского УЦ, которой нет в публичных trust
+store. Скачайте Russian Trusted Root CA и Sub CA, соберите один PEM (сначала
+root, затем sub) и укажите путь:
+
+```dotenv
+GIGA_CA_BUNDLE=/path/to/russian-trusted-ca-bundle.pem
+```
+
+`GIGA_VERIFY_SSL=false` отключает проверку сертификата (адаптер пишет
+предупреждение), но это небезопасно и не рекомендуется. Файл CA держите вне
+репозитория.
+
+Если `GIGA_CA_BUNDLE` указывает на отсутствующий или нечитаемый файл, шлюз
+всё равно стартует: GigaChat `/health` отдаёт `503` с detail, chat отвечает
+`503 provider_not_configured`, а OAuth-запросы не отправляются. TLS-проверка
+при этом **не** отключается молча. `GIGA_VERIFY_SSL=false` — явный opt-out:
+он снимает требование к CA bundle, пишет предупреждение в лог и оставляет
+соединение без проверки сертификата (только для локальной отладки).
+
+`GIGA_MODEL` переопределяет `default_model` native-провайдера, если указанная
+модель есть в его списке (`config/providers.json` → `models`). Неизвестное имя
+не применяется: остаётся прежняя модель, а в лог пишется warning со списком
+доступных моделей.
+
+### Переменные окружения
+
+| Переменная | По умолчанию | Описание |
+|---|---|---|
+| `GIGA_AUTH_KEY` | пусто | authorization key из консоли GigaChat |
+| `GIGA_CLIENT_ID` | пусто | client id (альтернатива ключу) |
+| `GIGA_CLIENT_SECRET` | пусто | client secret (пара к `GIGA_CLIENT_ID`) |
+| `GIGA_SCOPE` | `GIGACHAT_API_PERS` | OAuth scope |
+| `GIGA_MODEL` | `GigaChat-3-Ultra` | модель по умолчанию; применяется, только если есть в `models` провайдера |
+| `GIGA_BASE_URL` | `https://api.giga.chat/v1` | OpenAI-compatible base URL |
+| `GIGA_TOKEN_URL` | `https://ngw.devices.sberbank.ru:9443/api/v2/oauth` | OAuth endpoint |
+| `GIGA_CA_BUNDLE` | пусто | объединённый PEM с российскими CA |
+| `GIGA_VERIFY_SSL` | `true` | `false` отключает проверку TLS |
+| `GIGA_TIMEOUT_SECONDS` | `120` | таймаут HTTP-клиента |
+
+Эти переменные **не используют префикс `FP_`**; написания `FP_GIGA_*`
+принимаются как псевдонимы.
+
+### Ошибки
+
+- `401`/`403` после обновления токена → `upstream_auth_error` с исходным
+  статусом; проверьте ключ, пару client id/secret и scope.
+- `429` → `upstream_rate_limited`; `Retry-After` upstream'а пробрасывается.
+- `5xx` → `502 upstream_error`; сетевые ошибки и таймауты → `503
+  upstream_unavailable`.
+- Без креденшелов chat отвечает `503 provider_not_configured`, health — `503`.
+
+### Ограничения
+
+- Официальный API платный и квотируется аккаунтом; `max_rpm`/суточная квота в
+  `providers.json` — только локальный предохранитель.
+- Требуется CA bundle (см. выше); без него TLS-проверка падает.
+- Список моделей статический: адаптер не запрашивает каталог у upstream.
+- Vision/файлы не конвертируются: тело уходит как есть, поэтому поддержка
+  зависит от модели и формата запроса.
+
 ## Конфигурация
 
 ```json
@@ -158,13 +253,14 @@ discovery.
 }
 ```
 
-- `native`: `glm`, `qwen` или `deepseek`.
+- `native`: `glm`, `qwen`, `deepseek` или `giga`.
 - `base_url`: синтетический хост для внутреннего `httpx.ASGITransport`
-  (`http://glm.native`, `http://qwen.native`, `http://deepseek.native`).
-  Сетевых запросов на него нет.
+  (`http://glm.native`, `http://qwen.native`, `http://deepseek.native`,
+  `http://giga.native`). Сетевых запросов на него нет.
 - `models_path`/`chat_path`: `/v1/models` и `/v1/chat/completions`.
 - `max_concurrency`: для Qwen и GLM рекомендуется `1` (браузер/captcha).
-- `health_url` не нужен: health нативного провайдера проверяет token store.
+- `health_url` не нужен: health нативного провайдера проверяет token store
+  (для `giga` — наличие `GIGA_*` креденшелов).
 
 ## Как шлюз общается с провайдерами
 
@@ -174,7 +270,8 @@ discovery.
 concurrency, circuit breaker и fallback до первого байта ответа.
 
 Клиентский `Authorization`/`X-API-Key` **никогда** не пересылается провайдеру.
-Нативные адаптеры сами читают токены из `secrets/tokens.json`.
+Веб-адаптеры сами читают токены из `secrets/tokens.json`; GigaChat берёт
+OAuth-креденшелы из окружения (`GIGA_*`) и не использует token store.
 
 ## Добавить свой OpenAI-совместимый провайдер
 
@@ -210,5 +307,6 @@ curl http://127.0.0.1:8080/health
 curl -H "Authorization: Bearer <ключ>" http://127.0.0.1:8080/v1/models
 ```
 
-`check_upstreams.py` проверяет нативные провайдеры по token store, а внешние —
-по health URL. Ключи и токены не печатаются.
+`check_upstreams.py` проверяет веб-провайдеры по token store, GigaChat — по
+наличию `GIGA_*` креденшелов, а внешние — по health URL. Ключи и токены не
+печатаются.

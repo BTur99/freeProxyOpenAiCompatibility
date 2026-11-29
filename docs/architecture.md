@@ -2,11 +2,12 @@
 
 ## Почему один процесс
 
-Все три протокола портированы в Python и работают внутри одного FastAPI-сервиса:
+Все четыре upstream-протокола работают внутри одного FastAPI-сервиса:
 
 - GLM: подпись, Aliyun captcha/device-token pool, WAF-ошибки, SSE;
 - Qwen: встроенный Playwright-page для WAF-защищённых запросов, SSE;
-- DeepSeek: PoW через `wasmtime`, сессии, SSE, tool shim.
+- DeepSeek: PoW через `wasmtime`, сессии, SSE, tool shim;
+- GigaChat: OAuth-токен и проброс OpenAI-compatible JSON/SSE без разбора.
 
 Внешние bridge-процессы, Node.js и Go в runtime не используются. Стабильный
 контракт (OpenAI Chat Completions) остаётся прежним, а хрупкая часть изолирована
@@ -51,6 +52,7 @@ POST /v1/chat/completions
 | `native/pow.py` | DeepSeek PoW: WASM через `wasmtime`, `X-DS-PoW-Response` |
 | `native/qwen.py` | Qwen: Playwright page context, chat/SSE, tools |
 | `native/glm.py` | GLM: подпись, captcha, completion, edit-SSE, tools |
+| `native/giga.py` | GigaChat: OAuth-токен, JSON/SSE passthrough, маппинг ошибок |
 | `native/glm_captcha/` | порт Aliyun device-token/captcha (MIT) |
 | `middleware.py` | request ID, security headers, structured access log |
 | `metrics.py` | счётчики попыток/ошибок/токенов |
@@ -67,6 +69,8 @@ POST /v1/chat/completions
 4. Токен пишется в `secrets/tokens.json` (0600).
 5. Нативные провайдеры читают store напрямую: DeepSeek — PoW/сессии, Qwen —
    cookies/Baxia для встроенного browser-page, GLM — JWT и HTTP-подпись.
+   GigaChat — исключение: он не использует store, а получает OAuth-токен по
+   `GIGA_AUTH_KEY` / `GIGA_CLIENT_ID`+`GIGA_CLIENT_SECRET` (TTL 30 минут).
 6. `scripts/run_upstreams.py` оставлен как совместимый алиас и просто запускает
    `freeproxy`; отдельных bridge-процессов больше нет.
 
@@ -109,10 +113,12 @@ Fallback возможен только **до** отправки первого 
 
 `config/providers.json` — единственный реестр провайдеров. Он загружается один
 раз при старте. Чтобы применить изменения, перезапустите шлюз. Провайдер с
-полем `"native": "deepseek"` обслуживается внутри процесса; для него
-`base_url` — синтетический хост (`http://deepseek.native`), а не сетевой адрес.
+native-полем (`"native": "deepseek"`, `"giga"`, `"qwen"`, `"glm"`)
+обслуживается внутри процесса; для него `base_url` — синтетический хост
+(`http://deepseek.native`, `http://giga.native`), а не сетевой адрес.
 
-`Settings` читает `.env` и переменные `FP_*`. Секреты upstream'ов не хранятся в
+`Settings` читает `.env` и переменные `FP_*`; GigaChat использует свои имена
+`GIGA_*` (алиасы `FP_GIGA_*` тоже принимаются). Секреты upstream'ов не хранятся в
 JSON: используются `${ENV_VAR}` / `${ENV_VAR:-default}`. При отсутствии
 переменной без default старт падает с ошибкой, но без вывода значения.
 
