@@ -37,6 +37,17 @@ gateway. If Cursor brings the override back, use the values below.
 - Model IDs: `auto`, `coding`, `reasoning`, `fast`, `vision`, or namespaced
   IDs such as `deepseek/deepseek-chat`
 
+## Limitations
+
+- Cursor 3.32.10 has no **Override OpenAI Base URL** setting, so the values
+  above cannot be applied in the IDE.
+- The Cursor Agent CLI (`cursor-agent`) speaks Cursor's proprietary API and
+  fails against the gateway (`/v1/auth/exchange_user_api_key` → 404).
+- Vision and reasoning modes are not exposed to an external OpenAI-compatible
+  gateway in this version.
+- `freeproxy-setup --agent cursor` is reference-only: it cannot configure the
+  IDE or the CLI.
+
 ## Test evidence
 
 ```text
