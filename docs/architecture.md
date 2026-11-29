@@ -52,7 +52,7 @@ POST /v1/chat/completions
 | `native/pow.py` | DeepSeek PoW: WASM через `wasmtime`, `X-DS-PoW-Response` |
 | `native/qwen.py` | Qwen: Playwright page context, chat/SSE, tools |
 | `native/glm.py` | GLM: подпись, captcha, completion, edit-SSE, tools |
-| `native/giga.py` | GigaChat: OAuth-токен, JSON/SSE passthrough, маппинг ошибок |
+| `native/giga.py` | GigaChat: OAuth-токен, tools→legacy functions, JSON/SSE translation, маппинг ошибок |
 | `native/glm_captcha/` | порт Aliyun device-token/captcha (MIT) |
 | `middleware.py` | request ID, security headers, structured access log |
 | `metrics.py` | счётчики попыток/ошибок/токенов |

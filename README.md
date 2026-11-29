@@ -11,7 +11,8 @@ GigaChat. Все провайдеры работают **внутри одног
   реальной страницы (Qwen WAF не пропускает обычный HTTP); порт
   [FreeQwenApi](https://github.com/y13sint/FreeQwenApi);
 - **GigaChat (Sber)** — официальный OpenAI-совместимый API с OAuth-токеном и
-  российским CA bundle; креденшелы задаются в окружении.
+  российским CA bundle; `tools` транслируются в legacy `functions`, поэтому
+  tool calling работает через адаптер. Креденшелы задаются в окружении.
 
 Прокси написан на **Python 3.12 / FastAPI / httpx** и управляется через **uv**.
 Он даёт один адрес `http://127.0.0.1:8080/v1`, один клиентский ключ, общий
@@ -59,7 +60,7 @@ OpenCode / OpenAI SDK / curl
   ├─ native/glm.py       → chat.z.ai  (+ Aliyun captcha)
   ├─ native/qwen.py      → chat.qwen.ai (Playwright page context)
   ├─ native/deepseek.py  → chat.deepseek.com (PoW + SSE)
-  ├─ native/giga.py      → api.giga.chat (OAuth + SSE passthrough)
+  ├─ native/giga.py      → api.giga.chat (OAuth + tools→functions shim)
   └─ SSE / JSON passthrough
 ```
 
