@@ -73,7 +73,7 @@ uv run freeproxy-auth status
 
 GigaChat не использует token store и браузерный вход: задайте `GIGA_AUTH_KEY`
 или пару `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET` в окружении и перезапустите
-шлюз.
+шлюз. Пошаговая настройка — [gigachat.md](gigachat.md).
 
 ## 401 / 403
 
@@ -186,6 +186,8 @@ Upstream вернул `200`, но не JSON (или сломанный JSON). С
 
 ## GigaChat
 
+Полная инструкция по доступу, CA, `.env` и проверке: [gigachat.md](gigachat.md).
+
 ### Ошибка проверки сертификата
 
 `unable to get local issuer certificate` или `self-signed certificate in
@@ -221,14 +223,15 @@ CA и Sub CA. Если нужен явный opt-out (только локаль�
 Проверьте `GIGA_AUTH_KEY` (или пару `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`) и
 `GIGA_SCOPE` (`GIGACHAT_API_PERS`, `GIGACHAT_API_B2B`, `GIGACHAT_API_CORP`).
 При необходимости перевыпустите authorization key в консоли GigaChat и
-перезапустите шлюз.
+перезапустите шлюз. Подробнее: [gigachat.md](gigachat.md#3-env).
 
 ### `429` от GigaChat
 
 Это квота аккаунта, а не клиентский лимит шлюза. Смотрите `Retry-After` в
 ответе (шлюз пробрасывает его) и уменьшите `max_rpm`/параллелизм в
 `config/providers.json`; для клиента ошибка приходит как `429
-upstream_rate_limited`.
+upstream_rate_limited`. Физлицам доступен один поток —
+[gigachat.md](gigachat.md#6-потоки-и-лимиты).
 
 ### `provider_not_configured`
 

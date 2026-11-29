@@ -13,6 +13,7 @@ GigaChat. Все провайдеры работают **внутри одног
 - **GigaChat (Sber)** — официальный OpenAI-совместимый API с OAuth-токеном и
   российским CA bundle; `tools` транслируются в legacy `functions`, поэтому
   tool calling работает через адаптер. Креденшелы задаются в окружении.
+  Гайд: [docs/gigachat.md](docs/gigachat.md).
 
 Прокси написан на **Python 3.12 / FastAPI / httpx** и управляется через **uv**.
 Он даёт один адрес `http://127.0.0.1:8080/v1`, один клиентский ключ, общий
@@ -375,6 +376,9 @@ print(response.choices[0].message.content)
 | `FP_LOG_LEVEL` | `INFO` | уровень логов |
 | `FP_LOG_FORMAT` | `json` | `json` или `text` |
 | `FP_CORS_ORIGINS` | пусто | origins через запятую |
+
+Пошаговое подключение GigaChat (Sber ID, scope, CA Минцифры, `.env`, проверка):
+[docs/gigachat.md](docs/gigachat.md).
 
 Веб-провайдеры (GLM, Qwen, DeepSeek) работают в процессе и не требуют внешних
 upstream-ключей. GigaChat — официальный API, поэтому ему нужны креденшелы

@@ -1,0 +1,280 @@
+# Подключение GigaChat (Sber)
+
+GigaChat — единственный провайдер FreeProxyAPI с официальным
+OpenAI-совместимым API. Браузерный вход и token store ему не нужны: адаптер
+`src/freeproxy/native/giga.py` получает OAuth-токен по ключу из консоли и
+проксирует `POST /chat/completions` (JSON и SSE). Единственная внешняя
+сложность — российская цепочка TLS-сертификатов, которой нет в публичных trust
+store.
+
+> В этой ветке отдельных команд управления ещё нет (`freeproxy-up`,
+> `freeproxy-ca` появятся позже). Все шаги ниже выполняются вручную; когда
+> команды появятся, они заменят шаги 2 и 4.
+
+## 1. Получение доступа
+
+1. Войдите через **Sber ID** в Sber Studio:
+   <https://developers.sber.ru/studio/workspaces/my-space/get/gigachat-api>.
+2. Создайте проект (workspace) и выберите **GigaChat API**.
+3. В карточке проекта сгенерируйте **ключ авторизации** (Authorization key).
+   Это строка вида `base64(client_id:client_secret)`; она и есть значение
+   `GIGA_AUTH_KEY`. Пара `GIGA_CLIENT_ID` + `GIGA_CLIENT_SECRET` — эквивалент,
+   если консоль показывает их отдельно.
+4. Выберите **scope** под свой тип аккаунта:
+
+   | Scope | Кому |
+   |---|---|
+   | `GIGACHAT_API_PERS` | физлицо (по умолчанию) |
+   | `GIGACHAT_API_B2B` | юрлицо / ИП |
+   | `GIGACHAT_API_CORP` | корпоративный доступ |
+
+5. Freemium: физлицам ежемесячно выдаётся бесплатный пул токенов и доступен
+   **один** одновременный поток. Юрлицам и ИП — платные тарифы с бо́льшим числом
+   потоков. Точные квоты и биллинг определяет аккаунт GigaChat; шлюз их не
+   увеличивает.
+
+## 2. CA Минцифры
+
+GigaChat использует цепочку Russian Trusted (Минцифры), поэтому проверка TLS
+падает на стандартном наборе корневых сертификатов:
+`unable to get local issuer certificate` или
+`self-signed certificate in certificate chain`.
+
+Скачайте **Root CA** и **Sub CA** с <https://gu-st.ru> и соберите один PEM
+(root первым, sub вторым):
+
+```bash
+mkdir -p secrets/certs
+curl -fsSL https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt \
+  -o secrets/certs/russian_trusted_root_ca.pem
+curl -fsSL https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.crt \
+  -o secrets/certs/russian_trusted_sub_ca.pem
+cat secrets/certs/russian_trusted_root_ca.pem \
+    secrets/certs/russian_trusted_sub_ca.pem > secrets/certs/giga-ca-bundle.pem
+```
+
+Проверьте, что в bundle два сертификата:
+
+```bash
+openssl crl2pkcs7 -nocrl -certfile secrets/certs/giga-ca-bundle.pem \
+  | openssl pkcs7 -print_certs -noout
+```
+
+Зачем: `httpx` передаёт этот файл в TLS-слой как дополнительный trust store
+(`verify=<путь>`), и только после этого `api.giga.chat` и
+`ngw.devices.sberbank.ru` проходят проверку. Каталог `secrets/` исключён из
+git — bundle не попадёт в коммит.
+
+`GIGA_VERIFY_SSL=false` отключает проверку сертификата. Это **только для
+локальной отладки**: адаптер пишет предупреждение в лог, CA bundle в этом
+режиме игнорируется.
+
+## 3. `.env`
+
+Скопируйте `.env.example` в `.env` (если ещё не сделано), ограничьте права и
+заполните блок GigaChat:
+
+```bash
+cp -n .env.example .env
+chmod 600 .env
+```
+
+```dotenv
+# Ключ авторизации из консоли GigaChat (или пара CLIENT_ID + CLIENT_SECRET).
+GIGA_AUTH_KEY=<authorization-key>
+GIGA_CLIENT_ID=
+GIGA_CLIENT_SECRET=
+GIGA_SCOPE=GIGACHAT_API_PERS
+GIGA_MODEL=GigaChat-3-Ultra
+GIGA_BASE_URL=https://api.giga.chat/v1
+GIGA_CA_BUNDLE=secrets/certs/giga-ca-bundle.pem
+GIGA_VERIFY_SSL=true
+GIGA_TIMEOUT_SECONDS=120
+```
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `GIGA_AUTH_KEY` | пусто | authorization key из консоли |
+| `GIGA_CLIENT_ID` | пусто | client id (альтернатива ключу) |
+| `GIGA_CLIENT_SECRET` | пусто | client secret (пара к `GIGA_CLIENT_ID`) |
+| `GIGA_SCOPE` | `GIGACHAT_API_PERS` | OAuth scope |
+| `GIGA_MODEL` | `GigaChat-3-Ultra` | модель по умолчанию; применяется, только если есть в `models` провайдера |
+| `GIGA_BASE_URL` | `https://api.giga.chat/v1` | OpenAI-compatible base URL |
+| `GIGA_TOKEN_URL` | `https://ngw.devices.sberbank.ru:9443/api/v2/oauth` | OAuth endpoint |
+| `GIGA_CA_BUNDLE` | пусто | объединённый PEM с российскими CA |
+| `GIGA_VERIFY_SSL` | `true` | `false` отключает проверку TLS (небезопасно) |
+| `GIGA_TIMEOUT_SECONDS` | `120` | таймаут HTTP-клиента |
+
+Переменные используют собственное пространство `GIGA_*` без префикса `FP_`;
+написания `FP_GIGA_*` принимаются как псевдонимы. Достаточно либо
+`GIGA_AUTH_KEY`, либо пары `GIGA_CLIENT_ID` + `GIGA_CLIENT_SECRET`.
+
+Если `GIGA_CA_BUNDLE` указывает на отсутствующий или нечитаемый файл, шлюз не
+падает и не выключает TLS молча: GigaChat-провайдер остаётся unhealthy, `/health`
+отдаёт `503`, chat — `503 provider_not_configured`, OAuth-запросы не
+отправляются.
+
+## 4. Запуск и проверка
+
+```bash
+uv sync
+uv run freeproxy
+```
+
+Проверка health и моделей:
+
+```bash
+curl -s http://127.0.0.1:8080/readyz
+curl -s -H "Authorization: Bearer $FP_KEY" http://127.0.0.1:8080/v1/models
+uv run python scripts/check_upstreams.py
+```
+
+В `/v1/models` модели GigaChat идут с префиксом `giga/`. `check_upstreams.py`
+печатает строку `native giga`: `OK` при настроенных креденшелах и читаемом CA
+bundle, иначе `FAIL` с detail.
+
+Обычный chat-запрос:
+
+```bash
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $FP_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "giga/GigaChat-3-Ultra",
+    "messages": [{"role": "user", "content": "Привет"}]
+  }'
+```
+
+Стриминг (SSE проходит насквозь; `-N` отключает буферизацию curl):
+
+```bash
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $FP_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "giga/GigaChat-3-Ultra",
+    "stream": true,
+    "messages": [{"role": "user", "content": "Считай до пяти"}]
+  }'
+```
+
+## 5. Модели
+
+Провайдер отдаёт статический список из `config/providers.json`:
+
+| Модель | Примечание |
+|---|---|
+| `GigaChat-3-Ultra` | модель по умолчанию (`default_model`, `GIGA_MODEL`) |
+| `GigaChat-3-Pro` | |
+| `GigaChat-3-Lightning` | быстрая и дешёвая |
+| `GigaChat-2-Max` | предыдущее поколение |
+| `GigaChat-2-Pro` | |
+| `GigaChat-2` | |
+
+В запросах используйте пространство имён `giga/...`, например
+`giga/GigaChat-3-Pro`. Неизвестное имя уходит upstream как есть — GigaChat
+вернёт ошибку. `GIGA_MODEL` переопределяет `default_model`, только если имя есть
+в списке `models`; иначе остаётся прежняя модель и в лог пишется warning со
+списком доступных моделей.
+
+## 6. Потоки и лимиты
+
+- `GIGACHAT_API_PERS`: **1 одновременный поток**. В `config/providers.json` у
+  провайдера `max_concurrency: 1`, лишние запросы ждут в очереди
+  (`queue_timeout_seconds: 120`), затем получают `429`.
+- `GIGACHAT_API_B2B` / `GIGACHAT_API_CORP`: по умолчанию доступно 10 потоков —
+  `max_concurrency` можно поднять вручную.
+- `max_rpm: 30` и `max_requests_per_day: 400` — клиентские предохранители
+  шлюза; фактические квоты GigaChat определяются тарифом.
+- OAuth-токен живёт ~30 минут (`expires_at` приходит в миллисекундах epoch,
+  fallback — 1800 секунд). Адаптер обновляет его за **60 секунд** до истечения и
+  один раз принудительно после `401` от chat endpoint. Параллельные запросы
+  делят один токен, обновление сериализовано.
+
+## 7. Tools
+
+OpenAI-совместимый endpoint GigaChat **не** понимает `tools`: он вернёт XML-текст
+с `finish_reason="stop"`. Legacy-поля `functions`/`function_call` работают,
+поэтому адаптер переводит их в обе стороны. Запросы без tool-полей уходят
+байт-в-байт.
+
+Запрос:
+
+- непустой `tools` разворачивается в `functions` (`name`, `description`,
+  `parameters`), поле `tools` удаляется;
+- `tool_choice` → `function_call`: `"auto"`/`"none"` без изменений,
+  `{"type":"function","function":{"name":X}}` → `{"name":X}`;
+- assistant `tool_calls` → legacy `function_call` (аргументы из JSON-строки в
+  объект), `tool_call_id` используется, чтобы найти имя функции;
+- `role:"tool"` → `role:"function"`; `content` всегда валидный JSON: уже
+  валидный JSON уходит как есть, обычный текст оборачивается в JSON-строку
+  (`"# code_test"`), `null` → `""`.
+
+Ответ:
+
+- `message.function_call` → `message.tool_calls`
+  (`id`, `type:"function"`, `name`, `arguments` как JSON-строка),
+  `finish_reason:"tool_calls"`;
+- в SSE чанк с `delta.function_call` → `delta.tool_calls` с `index: 0`;
+- `function_call` без `name` в JSON-ответе → `502 upstream_error`; в уже
+  открытом потоке чанк остаётся legacy-формой с warning в лог.
+
+Ограничения:
+
+- legacy API принимает **один** вызов на assistant-сообщение: лишние
+  отбрасываются с warning;
+- `tool_choice: "required"` приближается через `{"name":X}` (единственная
+  функция) или `"auto"` — отдельного режима «обязательно» нет;
+- GigaChat отдаёт function_call **одним чанком**; фрагментированные
+  стриминговые `tool_calls` не поддерживаются;
+- `functions_state_id` клиенту не пробрасывается.
+
+Пример:
+
+```bash
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $FP_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "giga/GigaChat-3-Ultra",
+    "messages": [{"role": "user", "content": "Какая погода в Москве?"}],
+    "tools": [{
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Текущая погода в городе",
+        "parameters": {
+          "type": "object",
+          "properties": {"city": {"type": "string"}},
+          "required": ["city"]
+        }
+      }
+    }]
+  }'
+```
+
+## 8. Troubleshooting
+
+| Симптом | Причина и действие |
+|---|---|
+| `CERTIFICATE_VERIFY_FAILED`, `unable to get local issuer certificate` | Нет российского CA. Соберите `giga-ca-bundle.pem` (шаг 2) и укажите `GIGA_CA_BUNDLE`. `GIGA_VERIFY_SSL=false` — только для отладки. |
+| `GIGA_CA_BUNDLE` не найден | Путь не существует или файл не читается. Шлюз стартует, но провайдер unhealthy: `/health` → `503`, chat → `503 provider_not_configured`. Исправьте путь и перезапустите. |
+| `401` после обновления токена | Адаптер уже обновил OAuth-токен, значит отклонены креденшелы или scope. Проверьте `GIGA_AUTH_KEY` (или пару `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`) и `GIGA_SCOPE`; при необходимости перевыпустите ключ и перезапустите шлюз. |
+| `429 upstream_rate_limited` | Квота аккаунта, а не клиентский лимит. Смотрите `Retry-After`, держите один поток для `GIGACHAT_API_PERS`, уменьшите `max_rpm`/параллелизм. |
+| `404 model_not_found` / ошибка модели | Возьмите имя из `GET /v1/models` (`giga/...`) или проверьте `GIGA_MODEL`. |
+| `503 provider_not_configured` | Не задан ни `GIGA_AUTH_KEY`, ни пара `GIGA_CLIENT_ID` + `GIGA_CLIENT_SECRET`; либо не читается CA bundle при `GIGA_VERIFY_SSL=true`. |
+| `502 upstream_error` про `function_call without a name` | GigaChat вернул legacy-вызов без имени; OpenAI-клиент такую форму использовать не может. Повторите запрос; если повторяется — проверьте описание функции. |
+
+Подробнее по остальным ошибкам: [troubleshooting.md](troubleshooting.md#gigachat).
+
+## 9. Безопасность
+
+- Ключи GigaChat храните только в `.env` с правами `0600`; не коммитьте `.env`.
+- CA bundle держите в `secrets/certs/` — `secrets/` исключён из git.
+- Не публикуйте шлюз в интернет: держите его на loopback и задавайте
+  `FP_API_KEYS`.
+- Логи не содержат ключей: адаптер редактирует секреты в сообщениях upstream,
+  а `GIGA_AUTH_KEY`, `GIGA_CLIENT_ID` и `GIGA_CLIENT_SECRET` не попадают в
+  `/admin/*`.
+- `GIGA_VERIFY_SSL=false` допустим только на локальной машине и только на время
+  отладки.
