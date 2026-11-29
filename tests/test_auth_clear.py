@@ -36,6 +36,12 @@ def _paths(tmp_path: Path) -> AuthPaths:
     )
 
 
+@pytest.fixture(autouse=True)
+def _isolated_cwd(tmp_path, monkeypatch):
+    """Keep the default ``.env``/relative paths inside the test tmp dir."""
+    monkeypatch.chdir(tmp_path)
+
+
 def _seed_store(paths: AuthPaths, providers: tuple[str, ...] = ("glm", "qwen", "deepseek")) -> None:
     store = TokenStore(paths.store)
     for provider in providers:
@@ -243,6 +249,10 @@ def test_confirmation_phrases():
 def _cli_paths(monkeypatch, paths: AuthPaths) -> list[str]:
     monkeypatch.setenv("FP_AUTH_STORE_PATH", str(paths.store))
     monkeypatch.setenv("FP_AUTH_BROWSER_DIR", str(paths.browser_dir))
+    Path(".env").write_text(
+        "GIGA_AUTH_KEY=test-giga-secret\nGIGA_SCOPE=GIGACHAT_API_PERS\nFP_KEY=keep\n",
+        encoding="utf-8",
+    )
     return ["--store", str(paths.store)]
 
 
@@ -288,6 +298,9 @@ def test_cli_all_requires_stronger_phrase(tmp_path, monkeypatch):
         auth_cli.main([*args, "clear", "--provider", "all"])
     assert exc.value.code == 0
     assert TokenStore(paths.store).provider("qwen") is None
+    env_text = Path(".env").read_text(encoding="utf-8")
+    assert "GIGA_AUTH_KEY=" not in env_text
+    assert "FP_KEY=keep" in env_text
 
 
 def test_cli_missing_files_exit_zero(tmp_path, monkeypatch):
@@ -336,3 +349,29 @@ def test_output_never_contains_token_values(tmp_path):
     for value in SECRETS.values():
         assert value not in before
         assert value not in after
+
+
+def test_absent_env_keys_are_not_reported_as_missing_file(tmp_path):
+    paths = _paths(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text("OTHER_SETTING=keep-me\n", encoding="utf-8")
+
+    cleanup_plan = plan(paths=paths, provider="giga", env_file=env_file, dry_run=True)
+    outcome = execute(cleanup_plan)
+
+    assert has_changes(cleanup_plan) is False
+    assert env_file not in outcome.missing
+    assert outcome.missing == []
+    assert "remove none" in render_plan(cleanup_plan)
+    assert "Not found (skipped)" not in render_outcome(outcome)
+
+
+def test_absent_store_entries_are_not_reported_as_missing_file(tmp_path):
+    paths = _paths(tmp_path)
+    _seed_store(paths, ("qwen",))
+
+    cleanup_plan = plan(paths=paths, provider="glm", dry_run=True)
+    outcome = execute(cleanup_plan)
+
+    assert paths.store.is_file()
+    assert paths.store not in outcome.missing

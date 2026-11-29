@@ -156,7 +156,7 @@ def plan(
 ) -> CleanupPlan:
     """Build a cleanup plan without touching the filesystem."""
     provider, selected = _normalize_provider(provider)
-    env_path = Path(env_file) if env_file is not None else DEFAULT_ENV_FILE
+    env_path = (Path(env_file) if env_file is not None else DEFAULT_ENV_FILE).expanduser().resolve()
     env_values = environment if environment is not None else os.environ
 
     store_entries = tuple(item for item in selected if item in STORE_PROVIDERS)
@@ -338,7 +338,8 @@ def _execute_store(cleanup_plan: CleanupPlan, outcome: CleanupOutcome) -> None:
         return
     present = tuple(item for item in cleanup_plan.store_entries if item in data["providers"])
     if not present:
-        outcome.missing.append(cleanup_plan.store)
+        # The store exists, but the selected entries are already gone; do not
+        # report the file itself as missing.
         return
     if cleanup_plan.dry_run:
         outcome.would_remove.append(cleanup_plan.store)
@@ -370,7 +371,8 @@ def _execute_env(cleanup_plan: CleanupPlan, outcome: CleanupOutcome) -> None:
         return
     kept, removed = _strip_env_keys(text, cleanup_plan.env_keys)
     if not removed:
-        outcome.missing.append(path)
+        # The .env exists, but it has no selected keys left; do not report the
+        # file itself as missing.
         return
     if cleanup_plan.dry_run:
         outcome.would_remove.append(path)
