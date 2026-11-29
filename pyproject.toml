@@ -31,6 +31,7 @@ dev = [
 [project.scripts]
 freeproxy = "freeproxy.main:main"
 freeproxy-auth = "freeproxy.auth.cli:main"
+freeproxy-setup = "freeproxy.setup.cli:main"
 
 [build-system]
 requires = ["hatchling>=1.26"]
