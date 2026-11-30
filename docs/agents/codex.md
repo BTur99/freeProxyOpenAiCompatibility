@@ -1,31 +1,33 @@
 # Codex CLI
 
-Status: verified with Codex CLI 0.80.0 on 2026-11-28 (single `exec` prompt:
-`codex-ok`). The current Codex 0.172.0 is incompatible without a bridge.
+Статус: проверено с Codex CLI 0.80.0 2026-11-28 (один `exec`-промпт:
+`codex-ok`). Текущий Codex 0.172.0 несовместим без моста.
 
-## Prerequisites
+## Предварительные требования
 
-- FreeProxyAPI is running at `http://127.0.0.1:8080`.
-- At least one native provider is authorized: `uv run freeproxy-auth status`.
-- You have a client key from `FP_API_KEYS`.
-- Node.js/npm for the pinned `npx` run, or Codex CLI 0.80.x installed locally.
-- `~/.codex/config.toml` is writable.
+- FreeProxyAPI запущен на `http://127.0.0.1:8080`.
+- Авторизован хотя бы один нативный провайдер: `uv run freeproxy-auth status`.
+- У вас есть клиентский ключ из `FP_API_KEYS`.
+- Node.js/npm для закреплённого запуска через `npx` или локально установленный
+  Codex CLI 0.80.x.
+- `~/.codex/config.toml` доступен для записи.
 
-## 1. Configure
+## 1. Настройка
 
 ```bash
 uv run freeproxy-setup --agent codex --dry-run
 uv run freeproxy-setup --agent codex
 ```
 
-The CLI writes `~/.codex/config.toml`. When the file already exists it merges
-by table: missing `[model_providers.freeproxy]` and `[profiles.freeproxy]`
-tables are appended, existing ones are not duplicated, and the rest of the
-file is preserved. Existing `freeproxy` tables are not replaced without
-`--force`; `--force` rewrites only those two tables and still refuses inline
-or dotted-key definitions. Invalid TOML is left untouched even with `--force`.
+CLI записывает `~/.codex/config.toml`. Если файл уже существует, слияние идёт
+по таблицам: отсутствующие таблицы `[model_providers.freeproxy]` и
+`[profiles.freeproxy]` добавляются, существующие не дублируются, остальной
+файл сохраняется. Существующие таблицы `freeproxy` не заменяются без
+`--force`; `--force` переписывает только эти две таблицы и по-прежнему
+отказывается от inline-определений и dotted keys. Невалидный TOML не трогается
+даже с `--force`.
 
-Exact manual values:
+Точные значения для ручной настройки:
 
 ```toml
 model = "coding"
@@ -42,11 +44,11 @@ model = "coding"
 model_provider = "freeproxy"
 ```
 
-`env_key` is a name, not a value: Codex reads the key from the environment.
-The `freeproxy` profile is useful when you do not want to change the global
-`model`/`model_provider`; select it with your Codex version's profile option.
+`env_key` — это имя, а не значение: Codex читает ключ из окружения. Профиль
+`freeproxy` полезен, когда не хочется менять глобальные
+`model`/`model_provider`; выбирайте его опцией профиля вашей версии Codex.
 
-## 2. Set the API key
+## 2. Установка ключа API
 
 ```bash
 export FREEPROXY_API_KEY="<client key>"
@@ -58,26 +60,26 @@ PowerShell:
 $env:FREEPROXY_API_KEY = "<client key>"
 ```
 
-The key must be present in the environment of the Codex process. Do not paste
-it into `config.toml`.
+Ключ должен присутствовать в окружении процесса Codex. Не вставляйте его в
+`config.toml`.
 
-## 3. Verify
+## 3. Проверка
 
-Pin 0.80.0 so a newer Codex in `PATH` cannot change the wire protocol:
+Закрепите 0.80.0, чтобы более новый Codex в `PATH` не изменил wire-протокол:
 
 ```bash
 npx -y @openai/codex@0.80.0 exec --skip-git-repo-check \
   "Reply with exactly: codex-ok"
 ```
 
-Expected output contains `codex-ok`. If Codex 0.80.0 is already the `codex` on
-your `PATH`, `codex exec --skip-git-repo-check ...` is equivalent.
-`--skip-git-repo-check` lets the command run outside a Git repository.
+Ожидаемый вывод содержит `codex-ok`. Если Codex 0.80.0 уже является `codex` в
+вашем `PATH`, `codex exec --skip-git-repo-check ...` эквивалентен.
+`--skip-git-repo-check` позволяет команде работать вне Git-репозитория.
 
-## Models
+## Модели
 
-The generated file uses `coding` as the default. Change `model` (and the
-profile's `model`) to any gateway alias:
+Сгенерированный файл по умолчанию использует `coding`. Замените `model` (и
+`model` профиля) на любой alias шлюза:
 
 - `auto` — GLM Flash → Qwen Max → DeepSeek Chat.
 - `fast` — GLM Flash → Qwen Plus → DeepSeek Chat.
@@ -85,66 +87,67 @@ profile's `model`) to any gateway alias:
 - `reasoning` — DeepSeek Reasoner → GLM 5.3 → Qwen Max.
 - `vision` — Qwen 3.8 Max → GLM-5v.
 
-Namespaced IDs such as `glm/glm-4.7`, `qwen/qwen3.7-plus` and
-`deepseek/deepseek-chat` are also accepted by the gateway. They bypass alias
-fallback.
+Namespaced ID, например `glm/glm-4.7`, `qwen/qwen3.7-plus` и
+`deepseek/deepseek-chat`, шлюз тоже принимает. Они обходят alias-fallback.
 
-## Codex versions and bridges
+## Версии Codex и мосты
 
-`wire_api = "chat"` works through Codex 0.80.x. It is deprecated in
-0.81–0.83 and removed in 0.84+, where Codex uses the Responses API only. The
-gateway exposes `POST /v1/chat/completions`, not `/v1/responses`, so current
-Codex releases such as 0.172.0 cannot use this config directly. Expect a
-configuration error or a Responses request that the gateway cannot serve.
+`wire_api = "chat"` работает в Codex до 0.80.x включительно. В 0.81–0.83 он
+устарел, а в 0.84+ удалён: там Codex использует только Responses API. Шлюз
+предоставляет `POST /v1/chat/completions`, а не `/v1/responses`, поэтому
+текущие релизы Codex, например 0.172.0, не могут использовать этот конфиг
+напрямую. Ожидайте ошибку конфигурации или запрос Responses, который шлюз не
+может обслужить.
 
-Two options:
+Два варианта:
 
-1. **Pin 0.80.x** (verified):
+1. **Закрепить 0.80.x** (проверено):
 
    ```bash
    npx -y @openai/codex@0.80.0
    ```
 
-2. **Run a Responses → Chat bridge** in front of the gateway. Community
-   options include [LiteLLM](https://docs.litellm.ai/),
+2. **Запустить мост Responses → Chat** перед шлюзом. Среди вариантов от
+   сообщества — [LiteLLM](https://docs.litellm.ai/),
    [cliproxy-rs](https://github.com/search?q=cliproxy-rs&type=repositories)
-   and
+   и
    [codex-proxy](https://github.com/search?q=codex-proxy&type=repositories).
-   These bridges were **not verified with this gateway**; follow their own
-   documentation and keep the bridge on loopback.
+   Эти мосты **не проверялись с этим шлюзом**; следуйте их собственной
+   документации и держите мост на loopback.
 
-`freeproxy-setup` probes the `codex` found in `PATH` and prints a warning for
-0.81–0.83 (deprecated) and 0.84+ (will not work). The warning does not change
-the exit code. If you run a pinned old version through `npx` while `PATH`
-contains a newer `codex`, the warning can appear even though the `npx` run is
-correct; treat it as conservative.
+`freeproxy-setup` проверяет `codex`, найденный в `PATH`, и печатает
+предупреждение для 0.81–0.83 (устарел) и 0.84+ (не заработает). Предупреждение
+не меняет код выхода. Если вы запускаете закреплённую старую версию через
+`npx`, а в `PATH` стоит более новый `codex`, предупреждение может появиться,
+хотя запуск через `npx` корректен; считайте его консервативным.
 
-## Limitations
+## Ограничения
 
-- Only one non-interactive `exec` prompt was verified. The interactive TUI,
-  streaming behaviour, tool calls and reasoning display were not part of that
-  check.
-- Tool calling is forwarded by the gateway, but Codex 0.80.0 tool calls were
-  not verified.
-- Vision input is downgraded to `[image]` by the native providers.
-- A Codex upgrade can silently cross the 0.84 boundary; keep the pin or use a
-  bridge.
-- Codex may cache or display reasoning differently from OpenAI models; the
-  gateway still forwards `reasoning_content` only when the provider sends it.
+- Проверен только один неинтерактивный `exec`-промпт. Интерактивный TUI,
+  поведение streaming, вызовы инструментов и показ reasoning в эту проверку не
+  входили.
+- Tool calling шлюз пересылает, но вызовы инструментов в Codex 0.80.0 не
+  проверялись.
+- Нативные провайдеры понижают изображения до `[image]`.
+- Обновление Codex может незаметно перейти границу 0.84; сохраняйте закрепление
+  или используйте мост.
+- Codex может кэшировать или показывать reasoning иначе, чем модели OpenAI;
+  шлюз по-прежнему пересылает `reasoning_content`, только когда провайдер его
+  присылает.
 
-## Troubleshooting
+## Устранение неполадок
 
-- **401 `invalid_api_key`** — `FREEPROXY_API_KEY` is not visible to Codex, or
-  the value is not in `FP_API_KEYS`. Confirm the variable name in `env_key`
-  matches the exported name.
-- **404 `model_not_found`** — the `model` value is not an alias or namespaced
-  ID served by `/v1/models`, or `base_url` is missing `/v1`.
-- **Codex rejects `wire_api`** — you are on 0.81+ (deprecated) or 0.84+
-  (removed). Pin 0.80.0 or use a bridge.
-- **429 `rate_limit_exceeded`** — read `Retry-After` and `X-RateLimit-*`;
-  Codex retries and tool loops count against the client limits.
-- **503 `provider_unavailable`** — every alias candidate is unavailable or in
-  cooldown. Check `/readyz`, `/admin/status` and the gateway log.
-- **Streaming stops** — the gateway emits a terminal `stream_interrupted`
-  event; retry or select a direct model. Fallback happens only before the
-  first byte.
+- **401 `invalid_api_key`** — Codex не видит `FREEPROXY_API_KEY` или значения
+  нет в `FP_API_KEYS`. Убедитесь, что имя переменной в `env_key` совпадает с
+  экспортированным именем.
+- **404 `model_not_found`** — значение `model` не alias и не namespaced ID из
+  `/v1/models`, либо в `base_url` нет `/v1`.
+- **Codex отклоняет `wire_api`** — у вас 0.81+ (устарел) или 0.84+ (удалён).
+  Закрепите 0.80.0 или используйте мост.
+- **429 `rate_limit_exceeded`** — смотрите `Retry-After` и `X-RateLimit-*`;
+  повторы Codex и циклы инструментов расходуют клиентские лимиты.
+- **503 `provider_unavailable`** — все кандидаты alias'а недоступны или в
+  cooldown. Проверьте `/readyz`, `/admin/status` и лог шлюза.
+- **Streaming останавливается** — шлюз отправляет терминальное событие
+  `stream_interrupted`; повторите или выберите прямую модель. Fallback возможен
+  только до первого байта.

@@ -1,62 +1,63 @@
 # Cline
 
-Status: verified manually in the UI (user-confirmed) on 2026-11-28. Cline is a
-GUI VS Code extension; the setup is applied through its settings, not by
+Статус: проверено вручную в UI (подтверждено пользователем) 2026-11-28. Cline —
+GUI-расширение VS Code; настройка выполняется через его настройки, а не через
 `freeproxy-setup`.
 
-## Prerequisites
+## Предварительные требования
 
-- VS Code with the Cline extension installed.
-- FreeProxyAPI is running at `http://127.0.0.1:8080`.
-- At least one native provider is authorized: `uv run freeproxy-auth status`.
-- You have a client key from `FP_API_KEYS`.
+- VS Code с установленным расширением Cline.
+- FreeProxyAPI запущен на `http://127.0.0.1:8080`.
+- Авторизован хотя бы один нативный провайдер: `uv run freeproxy-auth status`.
+- У вас есть клиентский ключ из `FP_API_KEYS`.
 
-## 1. Configure
+## 1. Настройка
 
-Print the exact values:
+Напечатайте точные значения:
 
 ```bash
 uv run freeproxy-setup --agent cline
 ```
 
-The CLI never writes Cline's storage. In VS Code:
+CLI никогда не пишет в хранилище Cline. В VS Code:
 
-1. Open Cline → **Settings** → **API Configuration**.
+1. Откройте Cline → **Settings** → **API Configuration**.
 2. **API Provider**: `OpenAI Compatible`.
 3. **Base URL**: `http://127.0.0.1:8080/v1`.
-4. **API Key**: the client key from `FP_API_KEYS` (entered in Cline's own
-   settings).
-5. **Model ID**: `coding` (or `auto`, `fast`, `reasoning`, `vision`).
+4. **API Key**: клиентский ключ из `FP_API_KEYS` (вводится в собственных
+   настройках Cline).
+5. **Model ID**: `coding` (или `auto`, `fast`, `reasoning`, `vision`).
 
-The Base URL must end in `/v1`; Cline appends `/chat/completions` itself.
+Base URL должен заканчиваться на `/v1`; Cline сам дописывает
+`/chat/completions`.
 
-## 2. Set the API key
+## 2. Установка ключа API
 
-Source the key from your environment, then paste the value into Cline's API Key
-field. Cline stores it in its own extension settings, not in this repository.
+Возьмите ключ из своего окружения и вставьте значение в поле API Key в Cline.
+Cline хранит его в настройках собственного расширения, а не в этом репозитории.
 
 ```bash
 export FREEPROXY_API_KEY="<client key>"
 ```
 
-Do not put the key in a project file, a `.env` committed to Git, or a
-screenshot. If Cline offers an environment-variable reference in your version,
-prefer that; the field layout differs between releases.
+Не кладите ключ в файл проекта, в закоммиченный в Git `.env` или на скриншот.
+Если в вашей версии Cline поддерживает ссылку на переменную окружения,
+предпочтите её; расположение полей различается между релизами.
 
-## 3. Verify
+## 3. Проверка
 
-In a Cline chat, select the configured model and send:
+В чате Cline выберите настроенную модель и отправьте:
 
 ```text
 Reply with exactly: cline-ok
 ```
 
-Expected reply: `cline-ok`. This is a **manual check** and was not run in the
-verification environment.
+Ожидаемый ответ: `cline-ok`. Это **ручная проверка**, она не выполнялась в
+среде проверки.
 
-## Models
+## Модели
 
-Use these Model IDs directly:
+Используйте эти Model ID напрямую:
 
 - `auto` — GLM Flash → Qwen Max → DeepSeek Chat.
 - `fast` — GLM Flash → Qwen Plus → DeepSeek Chat.
@@ -64,28 +65,29 @@ Use these Model IDs directly:
 - `reasoning` — DeepSeek Reasoner → GLM 5.3 → Qwen Max.
 - `vision` — Qwen 3.8 Max → GLM-5v.
 
-Namespaced IDs such as `glm/glm-4.7` and `qwen/qwen3.7-plus` also work and
-skip alias fallback. Check `/v1/models` for the current list.
+Namespaced ID, например `glm/glm-4.7` и `qwen/qwen3.7-plus`, тоже работают и
+обходят alias-fallback. Актуальный список — в `/v1/models`.
 
-## Limitations
+## Ограничения
 
-- Cline's agentic tool use was not live-verified. The gateway forwards
-  `tool_calls`, but the native providers use a prompt shim.
-- Vision input is downgraded to `[image]` by the native providers.
-- Cline keeps the key in its own settings; clearing the extension data removes
-  it, and exporting settings may expose it.
-- GUI labels and field names change between Cline releases; the values above
-  stay the same.
+- Агентное использование инструментов в Cline не проверялось вживую. Шлюз
+  пересылает `tool_calls`, но нативные провайдеры используют prompt shim.
+- Нативные провайдеры понижают изображения до `[image]`.
+- Cline хранит ключ в своих настройках; очистка данных расширения удаляет его,
+  а экспорт настроек может его раскрыть.
+- Названия пунктов GUI и полей меняются между релизами Cline; значения выше
+  остаются прежними.
 
-## Troubleshooting
+## Устранение неполадок
 
-- **401 `invalid_api_key`** — the key field is empty, contains a provider
-  token instead of the `FP_API_KEYS` client key, or has surrounding spaces.
-- **404 `model_not_found`** — the Model ID is mistyped or the Base URL is
-  missing `/v1` (or already includes `/chat/completions`).
-- **429 `rate_limit_exceeded`** — read `Retry-After` and `X-RateLimit-*`;
-  Cline's tool loop can issue many requests. Lower concurrency or wait.
-- **503 `provider_unavailable`** — every alias candidate is unavailable or in
-  cooldown. Check `/readyz` and the gateway log.
-- **Streaming stops** — the gateway emits a terminal `stream_interrupted`
-  event; retry or pick a direct model.
+- **401 `invalid_api_key`** — поле ключа пустое, содержит токен провайдера
+  вместо клиентского ключа из `FP_API_KEYS` или в нём лишние пробелы по краям.
+- **404 `model_not_found`** — Model ID указан с ошибкой или в Base URL нет
+  `/v1` (либо он уже включает `/chat/completions`).
+- **429 `rate_limit_exceeded`** — смотрите `Retry-After` и `X-RateLimit-*`;
+  цикл инструментов Cline может отправлять много запросов. Снизьте concurrency
+  или подождите.
+- **503 `provider_unavailable`** — все кандидаты alias'а недоступны или в
+  cooldown. Проверьте `/readyz` и лог шлюза.
+- **Streaming останавливается** — шлюз отправляет терминальное событие
+  `stream_interrupted`; повторите или выберите прямую модель.
