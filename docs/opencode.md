@@ -1,5 +1,31 @@
 # OpenCode V2: подключение FreeProxyAPI
 
+## Быстрый запуск
+
+Самый простой путь — одна команда (готовит `.env`, gateway и запускает
+OpenCode):
+
+```bash
+uv run freeproxy-up
+```
+
+Если шлюз уже запущен и в `.env` задан `FP_API_KEYS`:
+
+```bash
+uv run freeproxy-opencode
+uv run freeproxy-opencode --dry-run
+uv run freeproxy-opencode --model freeproxy/giga-ultra
+```
+
+Лаунчер проверяет `/health` и `/v1/models`, создаёт `opencode.jsonc` из
+[examples/opencode.jsonc](../examples/opencode.jsonc), если файла ещё нет,
+выставляет `FREEPROXY_API_KEY` для дочернего процесса и запускает
+`opencode --standalone`. Значение ключа не печатается; `--dry-run` показывает
+только имя переменной. Существующий `opencode.jsonc` перезаписывается лишь с
+`--force` (с бэкапом `.bak-YYYYmmdd-HHMMSS`). Полная генерация конфига
+остаётся за `freeproxy-setup --agent opencode`. Ниже — ручная
+настройка и объяснение полей.
+
 Инструкция рассчитана на **OpenCode V2** (конфигурация `opencode.jsonc`,
 провайдеры в `providers`, модели в `models`). Для V1 используйте
 [гайд миграции](https://opencode.ai/docs/migrate-v1); этот провайдер в V1 не

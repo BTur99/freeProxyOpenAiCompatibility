@@ -1,0 +1,437 @@
+"""Download and validate the Russian Trusted CA chain used by GigaChat.
+
+GigaChat serves TLS with the Russian Trusted Root CA and Sub CA, which are not
+part of the default Python trust store. This command downloads both public
+certificates, validates them with :mod:`ssl`, writes an atomic PEM bundle and
+prints the ``GIGA_CA_BUNDLE`` line for the environment.
+
+The landing site at ``gu-st.ru`` presents the very chain that is missing from
+the default store, so the bootstrap download may need one unverified retry.
+That fallback is limited to certificate-verification failures on these two
+URLs; every other request and the whole rest of the project keep verification
+enabled. The downloaded files are then validated locally before they are used.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import ssl
+import sys
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+ROOT_URL = "https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt"
+SUB_URL = "https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.crt"
+
+ROOT_NAME = "russian_trusted_root_ca.pem"
+SUB_NAME = "russian_trusted_sub_ca.pem"
+BUNDLE_NAME = "giga-ca-bundle.pem"
+
+DEFAULT_DIR = Path("secrets") / "certs"
+DEFAULT_TIMEOUT = 20.0
+
+ClientFactory = Callable[[float, bool], httpx.Client]
+Warn = Callable[[str], None]
+
+
+class CAError(Exception):
+    """A user-facing CA install/check failure."""
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    ok: bool
+    path: Path
+    size: int | None = None
+    error: str | None = None
+
+    def as_json(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "ok": self.ok,
+            "path": str(self.path),
+            "size": self.size,
+        }
+        if self.error is not None:
+            payload["error"] = self.error
+        return payload
+
+
+@dataclass
+class InstallResult:
+    root: Path
+    sub: Path
+    bundle: Path
+    backups: list[tuple[Path, Path]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def _warn(message: str) -> None:
+    print(f"freeproxy-ca: warning: {message}", file=sys.stderr)
+
+
+def _describe(exc: BaseException, limit: int = 200) -> str:
+    text = " ".join(str(exc).split()) or type(exc).__name__
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
+
+
+def _is_certificate_error(exc: BaseException) -> bool:
+    """Return True only for TLS certificate-verification failures."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ssl.SSLCertVerificationError):
+            return True
+        lowered = str(current).lower()
+        if "certificate_verify_failed" in lowered or "certificate verify failed" in lowered:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _new_client(timeout: float, verify: bool = True) -> httpx.Client:
+    return httpx.Client(
+        timeout=timeout,
+        follow_redirects=True,
+        trust_env=False,
+        verify=verify,
+    )
+
+
+def _fetch(
+    url: str,
+    *,
+    timeout: float,
+    verify: bool,
+    client_factory: ClientFactory,
+) -> bytes:
+    with client_factory(timeout, verify) as client:
+        response = client.get(url)
+    if not 200 <= response.status_code < 300:
+        raise CAError(f"GET {url} -> HTTP {response.status_code}.")
+    if not response.content:
+        raise CAError(f"GET {url} returned an empty body.")
+    return response.content
+
+
+def download_certificate(
+    url: str,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    client_factory: ClientFactory | None = None,
+    warn: Warn | None = None,
+) -> bytes:
+    """Download one certificate, retrying unverified only on a TLS trust error."""
+    factory = client_factory or _new_client
+    try:
+        return _fetch(url, timeout=timeout, verify=True, client_factory=factory)
+    except CAError:
+        raise
+    except (httpx.HTTPError, OSError) as exc:
+        if not _is_certificate_error(exc):
+            raise CAError(f"cannot download {url}: {_describe(exc)}") from None
+
+    (warn or _warn)(
+        f"certificate verification failed for {url}; retrying the download with "
+        "an UNVERIFIED connection because gu-st.ru presents the chain that is "
+        "missing from the default trust store. The downloaded PEM is validated "
+        "locally before it is written."
+    )
+    try:
+        return _fetch(url, timeout=timeout, verify=False, client_factory=factory)
+    except CAError:
+        raise
+    except (httpx.HTTPError, OSError) as exc:
+        raise CAError(
+            f"cannot download {url} even without certificate verification: {_describe(exc)}"
+        ) from None
+
+
+def _normalise_pem(data: bytes, label: str) -> bytes:
+    try:
+        data.decode("ascii")
+    except UnicodeDecodeError:
+        raise CAError(f"{label} download is not PEM text (binary DER is not supported).") from None
+    text = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n").strip()
+    if not text:
+        raise CAError(f"{label} download is empty.")
+    if b"-----BEGIN CERTIFICATE-----" not in text:
+        raise CAError(f"{label} download is not a PEM certificate.")
+    return text + b"\n"
+
+
+def _validate_pems(entries: Mapping[str, bytes]) -> None:
+    """Load every PEM with ssl before anything is written to the target dir."""
+    with tempfile.TemporaryDirectory(prefix="freeproxy-ca-validate-") as tmp:
+        for label, data in entries.items():
+            candidate = Path(tmp) / f"{label}.pem"
+            candidate.write_bytes(data)
+            try:
+                ssl.create_default_context(cafile=str(candidate))
+            except (OSError, ssl.SSLError, ValueError) as exc:
+                raise CAError(f"{label} is not a valid PEM certificate: {_describe(exc)}") from None
+
+
+def _backup(path: Path) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    candidate = path.with_name(f"{path.name}.bak-{stamp}")
+    counter = 1
+    while candidate.exists():
+        candidate = path.with_name(f"{path.name}.bak-{stamp}-{counter}")
+        counter += 1
+    shutil.copy2(path, candidate)
+    return candidate
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=path.parent,
+    )
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_path, 0o600)
+        os.replace(temp_path, path)
+    except BaseException:
+        with suppress(OSError):
+            temp_path.unlink()
+        raise
+
+
+def _gigachat_bundle(env: Mapping[str, str]) -> str:
+    return (env.get("GIGA_CA_BUNDLE") or "").strip()
+
+
+def resolve_install_dir(
+    *,
+    directory: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+) -> Path:
+    """Pick the target directory: --dir, then GIGA_CA_BUNDLE parent, then CWD."""
+    if directory is not None:
+        return Path(directory).expanduser()
+    values = env if env is not None else os.environ
+    bundle = _gigachat_bundle(values)
+    if bundle:
+        return Path(bundle).expanduser().parent
+    return (cwd if cwd is not None else Path.cwd()) / DEFAULT_DIR
+
+
+def resolve_bundle_path(
+    *,
+    path: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+) -> Path:
+    """Pick the bundle to check: --path, then GIGA_CA_BUNDLE, then the default dir."""
+    if path is not None:
+        return Path(path).expanduser()
+    values = env if env is not None else os.environ
+    configured = _gigachat_bundle(values)
+    if configured:
+        return Path(configured).expanduser()
+    return resolve_install_dir(env=values, cwd=cwd) / BUNDLE_NAME
+
+
+def install(
+    target_dir: Path,
+    *,
+    force: bool = False,
+    timeout: float = DEFAULT_TIMEOUT,
+    client_factory: ClientFactory | None = None,
+    warn: Warn | None = None,
+) -> InstallResult:
+    """Download, validate and write root/sub/bundle; never partially overwrite."""
+    target_dir = target_dir.expanduser()
+    root_path = target_dir / ROOT_NAME
+    sub_path = target_dir / SUB_NAME
+    bundle_path = target_dir / BUNDLE_NAME
+    targets = (root_path, sub_path, bundle_path)
+
+    existing = [path for path in targets if path.exists()]
+    if existing and not force:
+        listed = "\n".join(f"  {path}" for path in existing)
+        raise CAError(
+            "CA file(s) already exist; refusing to overwrite without --force:\n"
+            f"{listed}\nRe-run with --force to back them up and replace them."
+        )
+
+    warnings: list[str] = []
+
+    def record(message: str) -> None:
+        warnings.append(message)
+        (warn or _warn)(message)
+
+    root_pem = _normalise_pem(
+        download_certificate(
+            ROOT_URL,
+            timeout=timeout,
+            client_factory=client_factory,
+            warn=record,
+        ),
+        "root CA",
+    )
+    sub_pem = _normalise_pem(
+        download_certificate(
+            SUB_URL,
+            timeout=timeout,
+            client_factory=client_factory,
+            warn=record,
+        ),
+        "sub CA",
+    )
+    bundle_pem = root_pem.rstrip(b"\n") + b"\n" + sub_pem.rstrip(b"\n") + b"\n"
+
+    # Validate all three before touching the target directory.
+    _validate_pems({"root CA": root_pem, "sub CA": sub_pem, "CA bundle": bundle_pem})
+
+    backups: list[tuple[Path, Path]] = []
+    for path in existing:
+        backups.append((path, _backup(path)))
+
+    _atomic_write(root_path, root_pem)
+    _atomic_write(sub_path, sub_pem)
+    _atomic_write(bundle_path, bundle_pem)
+    return InstallResult(
+        root=root_path,
+        sub=sub_path,
+        bundle=bundle_path,
+        backups=backups,
+        warnings=warnings,
+    )
+
+
+def check_bundle(path: Path) -> CheckResult:
+    if not path.is_file():
+        return CheckResult(False, path, None, f"CA bundle not found: {path}")
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        return CheckResult(False, path, None, f"cannot stat {path}: {_describe(exc)}")
+    if size == 0:
+        return CheckResult(False, path, size, f"CA bundle is empty: {path}")
+    try:
+        ssl.create_default_context(cafile=str(path))
+    except (OSError, ssl.SSLError, ValueError) as exc:
+        return CheckResult(
+            False,
+            path,
+            size,
+            f"CA bundle is not loadable: {path} ({_describe(exc)})",
+        )
+    return CheckResult(True, path, size, None)
+
+
+def _positive_timeout(value: str) -> float:
+    try:
+        timeout = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("timeout must be a number of seconds") from None
+    if timeout <= 0:
+        raise argparse.ArgumentTypeError("timeout must be greater than zero")
+    return timeout
+
+
+def _install_command(args: argparse.Namespace) -> int:
+    target_dir = resolve_install_dir(directory=args.dir)
+    try:
+        result = install(target_dir, force=args.force, timeout=args.timeout)
+    except CAError as exc:
+        print(f"freeproxy-ca: error: {exc}", file=sys.stderr)
+        return 1
+    except (OSError, UnicodeError) as exc:
+        print(
+            f"freeproxy-ca: error: cannot write to {target_dir}: {_describe(exc)}",
+            file=sys.stderr,
+        )
+        return 1
+
+    root = result.root.resolve()
+    sub = result.sub.resolve()
+    bundle = result.bundle.resolve()
+    lines = [
+        "FreeProxyAPI CA bundle",
+        f"  root    {root}",
+        f"  sub     {sub}",
+        f"  bundle  {bundle}",
+    ]
+    for original, backup in result.backups:
+        lines.append(f"  backup  {original} -> {backup}")
+    lines.append(f"GIGA_CA_BUNDLE={bundle}")
+    print("\n".join(lines))
+    return 0
+
+
+def _check_command(args: argparse.Namespace) -> int:
+    path = resolve_bundle_path(path=args.path)
+    result = check_bundle(path)
+    if args.json:
+        print(json.dumps(result.as_json(), ensure_ascii=False))
+    elif result.ok:
+        print(f"CA bundle OK: {result.path} ({result.size} bytes)")
+    else:
+        print(f"CA bundle ERROR: {result.error}", file=sys.stderr)
+    return 0 if result.ok else 1
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="freeproxy-ca",
+        description="Install and validate the Russian Trusted CA bundle for GigaChat.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    install_parser = subparsers.add_parser(
+        "install",
+        help="download the Russian Trusted CA chain and build a PEM bundle",
+    )
+    install_parser.add_argument(
+        "--dir",
+        help=f"target directory (default: {DEFAULT_DIR.as_posix()} or GIGA_CA_BUNDLE parent)",
+    )
+    install_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="back up and replace existing CA files",
+    )
+    install_parser.add_argument(
+        "--timeout",
+        type=_positive_timeout,
+        default=DEFAULT_TIMEOUT,
+        help=f"per-request download timeout in seconds (default: {DEFAULT_TIMEOUT:g})",
+    )
+
+    check_parser = subparsers.add_parser("check", help="validate an existing CA bundle")
+    check_parser.add_argument(
+        "--path",
+        help="bundle path (default: GIGA_CA_BUNDLE, then secrets/certs/giga-ca-bundle.pem)",
+    )
+    check_parser.add_argument("--json", action="store_true", help="machine-readable output")
+
+    args = parser.parse_args(argv)
+    if args.command == "install":
+        return _install_command(args)
+    return _check_command(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

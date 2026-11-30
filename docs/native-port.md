@@ -1,159 +1,167 @@
-# Native Python port (one process, no upstream services)
+# Нативный порт на Python (один процесс, без внешних сервисов)
 
-This document tracks the migration from the current gateway architecture to a
-single FastAPI process that speaks directly to DeepSeek, Qwen and GLM.
+Документ описывает миграцию с текущей архитектуры шлюза на один процесс
+FastAPI, который напрямую общается с DeepSeek, Qwen и GLM.
 
-## Goal
+## Цель
 
-One `uv run freeproxy` process, one port, no separate `:3001`, `:3264` or
-`:9655` services. The public OpenAI-compatible API, auth onboarding, rate
-limits, aliases and OpenCode config stay the same.
+Один процесс `uv run freeproxy`, один порт, без отдельных сервисов на `:3001`,
+`:3264` или `:9655`. Публичный OpenAI-совместимый API, первичная авторизация
+(onboarding), rate limits, alias'ы и конфиг OpenCode остаются прежними.
 
-## What is already reusable
+## Что уже можно переиспользовать
 
-- `freeproxy-auth`: captures browser tokens/cookies into `secrets/tokens.json`.
-- Client API keys, rate limits, aliases, model routing and OpenCode config.
-- SSE/JSON response plumbing and admin/status endpoints.
-- `wasmtime` for the DeepSeek PoW WASM solver.
+- `freeproxy-auth`: сохраняет браузерные токены/cookies в `secrets/tokens.json`.
+- Клиентские API-ключи, rate limits, alias'ы, маршрутизация моделей и конфиг
+  OpenCode.
+- Обвязка SSE/JSON-ответов и admin/status-эндпоинты.
+- `wasmtime` для WASM-решателя PoW в DeepSeek.
 
-## Stage 1 — DeepSeek native
+## Стадия 1 — нативный DeepSeek
 
-Port `FreeDeepseekAPI` core:
+Переносим ядро `FreeDeepseekAPI`:
 
-- auth headers from `secrets/tokens.json` (`token`, `cookie`, `hif_*`, `wasm_url`);
-- PoW WASM solver (`wasm_solve` via `wasmtime`);
+- auth-заголовки из `secrets/tokens.json` (`token`, `cookie`, `hif_*`,
+  `wasm_url`);
+- WASM-решатель PoW (`wasm_solve` через `wasmtime`);
 - `/api/v0/chat_session/create`;
-- `/api/v0/chat/completion` SSE parser (fragments, reasoning, finish reason);
-- prompt formatter and JSON tool-call shim;
+- SSE-парсер `/api/v0/chat/completion` (фрагменты, reasoning, finish reason);
+- форматтер промптов и JSON-шим для tool calls;
 - `deepseek-chat`, `deepseek-reasoner`, `deepseek-chat-search`;
-- OpenAI JSON and SSE output.
+- вывод OpenAI JSON и SSE.
 
-Remove the external DeepSeek base URL after this stage.
+После этой стадии внешний base URL DeepSeek удаляется.
 
-## Stage 2 — Qwen native
+## Стадия 2 — нативный Qwen
 
-Port the Qwen request path into Python:
+Переносим путь запроса Qwen на Python:
 
-- persistent Playwright profile from `freeproxy-auth` (token + cookies + Baxia);
+- постоянный профиль Playwright от `freeproxy-auth` (токен + cookies + Baxia);
 - `POST /api/v2/chats/new`;
 - `POST /api/v2/chat/completions?chat_id=...` SSE;
-- token refresh from the page when it expires;
-- tool-call and reasoning passthrough;
-- OpenAI JSON/SSE output.
+- обновление токена со страницы, когда он истекает;
+- проброс tool calls и reasoning;
+- вывод OpenAI JSON/SSE.
 
-No Node.js process. Browser is internal to the Python service and only used for
-Qwen/GLM sessions that need the web WAF context.
+Процесс Node.js не нужен. Браузер работает внутри Python-сервиса и
+используется только для сессий Qwen/GLM, которым нужен контекст web WAF.
 
-## Stage 3 — GLM native
+## Стадия 3 — нативный GLM
 
-Hardest stage:
+Самая сложная стадия:
 
-- port token/device-session handling from the Go token collector and Python
-  reference scripts (`captcha_param_gen.py`, `device_token_gen.py`,
+- переносим обработку токенов/device-сессий из Go-коллектора токенов и
+  референсных Python-скриптов (`captcha_param_gen.py`, `device_token_gen.py`,
   `signature_gen.py`);
-- Aliyun captcha param generation and request signature;
+- генерация параметров captcha Aliyun и подпись запроса;
 - `/api/v2/chat/completions` SSE;
-- agent mode/tool-call prompt shim;
-- session pool and WAF cooldown.
+- prompt-шим для agent mode/tool calls;
+- пул сессий и cooldown на WAF.
 
-No Go process at runtime. Token collection may remain a one-time browser step,
-but the collected data is consumed by the Python service.
+В рантайме процесс Go не нужен. Сбор токенов может остаться разовым шагом в
+браузере, но собранные данные использует Python-сервис.
 
-## Definition of done
+## Определение готовности
 
-- `config/providers.json` has only native providers; no `base_url` to external
-  proxies.
-- Stopping the three upstream projects does not affect `uv run freeproxy`.
-- DeepSeek/Qwen/GLM chat and streaming work through `/v1/chat/completions`.
-- Tool calls work from OpenCode for at least `coding`/`auto` aliases.
-- Tests mock upstream protocols; real-account checks are documented separately.
-- README/docs no longer instruct users to run three proxy servers.
+- В `config/providers.json` только нативные провайдеры; нет `base_url` на
+  внешние прокси.
+- Остановка трёх upstream-проектов не влияет на `uv run freeproxy`.
+- Чат и стриминг DeepSeek/Qwen/GLM работают через `/v1/chat/completions`.
+- Tool calls работают из OpenCode хотя бы для alias'ов `coding`/`auto`.
+- Тесты мокают протоколы upstream; проверки на реальном аккаунте
+  документируются отдельно.
+- README/docs больше не предлагают пользователю запускать три прокси-сервера.
 
-## Current status
+## Текущий статус
 
-- [x] Browser auth capture for all three providers.
-- [x] `wasmtime` dependency for DeepSeek PoW.
-- [x] DeepSeek native adapter (auth store, PoW, session create, SSE parser,
-      tool-call shim, OpenAI JSON/SSE, in-process ASGI provider).
-- [x] Qwen native adapter (in-process Playwright page context, WAF-safe fetch,
-      chat creation, SSE parser, tool-call shim).
-- [x] GLM native adapter (direct HTTP signature, Aliyun captcha, device-token
-      pool fallback, SSE parser, tool-call shim).
-- [x] Remove upstream gateway configuration and docs.
+- [x] Захват авторизации в браузере для всех трёх провайдеров.
+- [x] Зависимость `wasmtime` для PoW в DeepSeek.
+- [x] Нативный адаптер DeepSeek (хранилище auth, PoW, создание сессии,
+      SSE-парсер, шим для tool calls, OpenAI JSON/SSE, in-process ASGI
+      провайдер).
+- [x] Нативный адаптер Qwen (in-process контекст страницы Playwright,
+      WAF-safe fetch, создание чата, SSE-парсер, шим для tool calls).
+- [x] Нативный адаптер GLM (прямая HTTP-подпись, captcha Aliyun, fallback на
+      пул device-токенов, SSE-парсер, шим для tool calls).
+- [x] Удалена конфигурация upstream-шлюза и посвящённая ей документация.
 
-### Stage 2 notes (Qwen)
+### Замечания по стадии 2 (Qwen)
 
-- `src/freeproxy/native/qwen.py` keeps one Playwright page for the process and
-  serializes requests (`max_concurrency: 1`).
-- The page loads `chat.qwen.ai`, gets the short-lived `localStorage.token`, and
-  performs `/api/v2/chats/new` + `/api/v2/chat/completions` via `page.evaluate`.
-  This is required because Qwen's Aliyun Baxia WAF rejects plain HTTP and
-  Node-side streaming. Captured `baxia_headers` and cookies are injected.
-- The response is streamed back through an exposed page function so Python can
-  emit OpenAI SSE deltas in real time.
-- Browser round-trips are bounded. The **first** round-trip (token resolve,
-  `POST /api/v2/chats/new`, and the completion POST that returns the response
-  headers) is capped at `FIRST_RESPONSE_TIMEOUT_SECONDS` (90s), or the provider
-  timeout if smaller, so an Aliyun WAF challenge fails fast instead of waiting
-  out a 600s provider timeout.
-- Streaming uses an **idle** timeout: the full `timeout_ms` applies per event
-  since the last received chunk, not to the whole completion, so a long but
-  healthy answer is not truncated. A silent stream fails fast with
-  `503 upstream_unavailable` ("Qwen stream stalled"), cancels the page reader
-  and drops the in-page handle.
-- Models are discovered from a single Qwen web endpoint, `GET /api/v2/models`,
-  through the **already-started** page only. Both observed payload shapes are
-  accepted — the nested `data.data` envelope and a top-level `data` list.
-  `/v1/models` never launches Playwright: it reports the account's
-  list while the page is warm and the static `MODELS` tuple otherwise.
-  Discovery is bounded by `FIRST_RESPONSE_TIMEOUT_SECONDS`, so a WAF challenge
-  cannot stall a listing.
-- `QwenService.models()` caches the discovered IDs for `300s` behind an
-  `asyncio.Lock`. A failed discovery is retried after ~`30s` instead of on
-  every call; a failed refresh keeps the last good list, and with no list at
-  all the static `MODELS` tuple is used. A completed chat schedules a
-  background warm refresh; that task is owned by the service and cancelled on
-  close (`QwenService.aclose`). Names explicitly requested from a discovered
-  list are kept for the upstream call instead of being folded to the default.
-- Upstream `Not_Found` / `Model_Not_Found` / "Model not found" on create-chat
-  or the completion POST maps to `404 model_not_found` with a message naming
-  the model. `unauthorized` / "Token has expired" (or HTTP 401/403) maps to
-  `401 upstream_auth_error` with the `freeproxy-auth login qwen` hint; the
-  gateway still surfaces provider auth failures to clients as `503`, as for
-  any upstream 401/403.
-- Cleanup (response-handle removal, token re-read, chat deletion) is capped at
-  `CLEANUP_TIMEOUT_SECONDS` (5s) per step and its errors are suppressed, so
-  teardown cannot raise or hang on normal completion, error paths or client
-  disconnect. The request lock is released only by the request that owns it.
-- Aliyun punish bodies (`_____tmd_____/punish`) are detected in non-SSE and
-  error responses and reported as `502 upstream_error` with an
-  "(Aliyun WAF challenge)" hint; body slices stay capped at 300 characters.
-- To clear a manual Access Verification slider, run with
-  `FP_QWEN_HEADLESS=false` and finish `uv run freeproxy-auth login qwen` in the
-  visible window; the service never attempts to solve captchas itself.
+- `src/freeproxy/native/qwen.py` держит одну страницу Playwright на процесс и
+  сериализует запросы (`max_concurrency: 1`).
+- Страница загружает `chat.qwen.ai`, получает короткоживущий
+  `localStorage.token` и выполняет `/api/v2/chats/new` +
+  `/api/v2/chat/completions` через `page.evaluate`. Это необходимо, потому что
+  Aliyun Baxia WAF у Qwen отклоняет обычный HTTP и стриминг со стороны Node.
+  Захваченные `baxia_headers` и cookies подставляются.
+- Ответ стримится обратно через экспортированную функцию страницы, чтобы
+  Python мог отдавать дельты OpenAI SSE в реальном времени.
+- Круговые обращения к браузеру ограничены по времени. **Первый** round-trip
+  (получение токена, `POST /api/v2/chats/new` и completion POST, возвращающий
+  заголовки ответа) ограничен `FIRST_RESPONSE_TIMEOUT_SECONDS` (90s) или
+  таймаутом провайдера, если он меньше, — так challenge Aliyun WAF падает
+  быстро, а не выжидает 600-секундный таймаут провайдера.
+- Для стриминга используется **idle**-таймаут: полный `timeout_ms` применяется
+  к каждому событию с момента последнего полученного чанка, а не ко всему
+  завершению, поэтому долгий, но живой ответ не обрывается. Молчащий стрим
+  быстро падает с `503 upstream_unavailable` (`Qwen stream stalled`), отменяет
+  reader страницы и сбрасывает in-page handle.
+- Модели обнаруживаются через единственный веб-эндпоинт Qwen,
+  `GET /api/v2/models`, только через **уже запущенную** страницу. Принимаются
+  обе наблюдаемые формы payload — вложенный конверт `data.data` и список
+  `data` верхнего уровня. `/v1/models` никогда не запускает Playwright: пока
+  страница «тёплая», отдаётся список аккаунта, иначе — статический кортеж
+  `MODELS`. Обнаружение ограничено `FIRST_RESPONSE_TIMEOUT_SECONDS`, поэтому
+  challenge WAF не может подвесить листинг.
+- `QwenService.models()` кэширует найденные ID на `300s` под `asyncio.Lock`.
+  Неудачное обнаружение повторяется через ~`30s`, а не при каждом вызове;
+  неудачное обновление сохраняет последний удачный список, а если списка нет
+  вовсе — используется статический кортеж `MODELS`. Завершённый чат планирует
+  фоновое «тёплое» обновление; этой задачей владеет сервис, и при закрытии она
+  отменяется (`QwenService.aclose`). Имена, явно запрошенные из найденного
+  списка, передаются в upstream-вызов как есть, а не сворачиваются к дефолтной
+  модели.
+- Upstream-ответы `Not_Found` / `Model_Not_Found` / `Model not found` на
+  create-chat или completion POST мапятся в `404 model_not_found` с сообщением,
+  называющим модель. `unauthorized` / `Token has expired` (или HTTP 401/403)
+  мапятся в `401 upstream_auth_error` с подсказкой `freeproxy-auth login qwen`;
+  клиентам шлюз по-прежнему отдаёт ошибки авторизации провайдера как `503`, как
+  и для любого upstream 401/403.
+- Очистка (снятие response-handle, перечитывание токена, удаление чата)
+  ограничена `CLEANUP_TIMEOUT_SECONDS` (5s) на шаг, а её ошибки подавляются,
+  поэтому teardown не может упасть или зависнуть при нормальном завершении, на
+  путях ошибок или при отключении клиента. Блокировку запроса освобождает
+  только владеющий ею запрос.
+- Тела punish-ответов Aliyun (`_____tmd_____/punish`) распознаются в не-SSE и
+  ошибочных ответах и отдаются как `502 upstream_error` с подсказкой
+  `(Aliyun WAF challenge)`; срезы тела по-прежнему ограничены 300 символами.
+- Чтобы пройти ручную проверку Access Verification (слайдер), запустите с
+  `FP_QWEN_HEADLESS=false` и завершите `uv run freeproxy-auth login qwen` в
+  видимом окне; сам сервис никогда не пытается решать captcha.
 
-### Stage 3 notes (GLM)
+### Замечания по стадии 3 (GLM)
 
-- `src/freeproxy/native/glm.py` implements the HMAC-SHA256 request signature,
-  direct `/api/v2/chat/completions` calls and the Z.AI edit-based SSE parser.
-- `src/freeproxy/native/glm_captcha/` is an MIT-attributed Python port of the
-  reference device-token/captcha scripts. It can mint a device token from a
-  fresh `InitCaptchaV3` session or consume a `tokens.sqlite` harvested by the
-  legacy collector (`FP_GLM_TOKENS_DB`).
-- Single-use chat IDs are generated per request; there is no pre-warmed session
-  pool. WAF/HTTP failures feed the existing provider circuit breaker instead of
-  a dedicated GLM cooldown loop.
-- Aliyun's risk engine can still answer `F001` for synthetic/foreign device
-  sessions. That is a risk decision, not a crypto error; using a token pool
-  harvested from the same account/IP is the reliable path.
+- `src/freeproxy/native/glm.py` реализует HMAC-SHA256-подпись запроса, прямые
+  вызовы `/api/v2/chat/completions` и SSE-парсер Z.AI на основе edit-событий.
+- `src/freeproxy/native/glm_captcha/` — Python-порт референсных скриптов
+  device-token/captcha с указанием лицензии MIT. Он может выпустить device-токен
+  из свежей сессии `InitCaptchaV3` или использовать `tokens.sqlite`, собранный
+  legacy-коллектором (`FP_GLM_TOKENS_DB`).
+- Одноразовые chat ID генерируются на каждый запрос; пула предварительно
+  прогретых сессий нет. Сбои WAF/HTTP попадают в существующий circuit breaker
+  провайдера, а не в отдельный цикл cooldown для GLM.
+- Risk-движок Aliyun всё ещё может ответить `F001` для синтетических/чужих
+  device-сессий. Это решение risk-движка, а не ошибка криптографии; надёжный
+  путь — пул токенов, собранный с того же аккаунта/IP.
 
-### Known gaps
+### Известные пробелы
 
-- Vision image upload is not ported for native Qwen/GLM; image parts are folded
-  to `[image]` text in the prompt.
-- Qwen uses the single account in `secrets/tokens.json`; the multi-account
-  round-robin pool from FreeQwenApi is not ported.
-- GLM has no agent ultra/LoRA tool parser; the shared JSON tool shim is used.
+- Загрузка изображений для vision не портирована в нативные Qwen/GLM; части с
+  изображениями сворачиваются в текст `[image]` в промпте.
+- Qwen использует единственный аккаунт из `secrets/tokens.json`;
+  multi-account пул с round-robin из FreeQwenApi не портирован.
+- У GLM нет парсера tool calls для agent ultra/LoRA; используется общий
+  JSON-шим для tool calls.
 
-Tests mock all provider protocols with `httpx.MockTransport` / fake transports;
-no real account is used in CI.
+Тесты мокают все протоколы провайдеров через `httpx.MockTransport` / фейковые
+транспорты; в CI реальный аккаунт не используется.

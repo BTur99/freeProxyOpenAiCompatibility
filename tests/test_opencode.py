@@ -1,0 +1,336 @@
+from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from pathlib import Path
+
+import httpx
+import pytest
+
+from freeproxy import opencode
+from freeproxy.opencode import KEY_ENV_NAME, main, normalise_base_url
+
+KEY = "client-key-0123456789abcdef"
+EXAMPLE_TEXT = '{\n  // example config\n  "model": "freeproxy/auto"\n}\n'
+
+
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in list(os.environ):
+        if name.startswith("FP_"):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv(KEY_ENV_NAME, raising=False)
+
+
+def _client_for(handler: Callable[[httpx.Request], httpx.Response]) -> httpx.Client:
+    return httpx.Client(
+        transport=httpx.MockTransport(handler),
+        timeout=3.0,
+        follow_redirects=False,
+        trust_env=False,
+    )
+
+
+def _gateway_handler(
+    *,
+    health_status: int = 200,
+    models_status: int = 200,
+    expected_key: str = KEY,
+) -> Callable[[httpx.Request], httpx.Response]:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(health_status, json={"status": "ok"})
+        if request.url.path == "/v1/models":
+            assert request.headers.get("Authorization") == f"Bearer {expected_key}"
+            return httpx.Response(models_status, json={"data": []})
+        return httpx.Response(404)
+
+    return handler
+
+
+def _down_handler(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("connection refused")
+
+
+def _example(tmp_path: Path) -> Path:
+    path = tmp_path / "checkout" / "examples" / "opencode.jsonc"
+    path.parent.mkdir(parents=True)
+    path.write_text(EXAMPLE_TEXT, encoding="utf-8")
+    return path
+
+
+def _fake_exec(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    calls: dict[str, object] = {}
+
+    def fake(file: str, args: list[str], env: dict[str, str]) -> None:
+        calls["file"] = file
+        calls["args"] = args
+        calls["env"] = env
+
+    monkeypatch.setattr(opencode.os, "execvpe", fake)
+    return calls
+
+
+def _prepare(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    handler: Callable[[httpx.Request], httpx.Response] | None = None,
+    binary: str | None = "/usr/bin/opencode",
+    example: bool = True,
+) -> dict[str, object]:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FP_API_KEYS", KEY)
+    monkeypatch.setattr(opencode, "_new_client", lambda: _client_for(handler or _gateway_handler()))
+    monkeypatch.setattr(opencode.shutil, "which", lambda name: binary)
+    if example:
+        path = _example(tmp_path)
+        monkeypatch.setattr(opencode, "_example_path", lambda: path)
+    return _fake_exec(monkeypatch)
+
+
+# ---------------------------------------------------------------------------
+# Launch
+
+
+def test_launch_exports_key_and_passes_args(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _prepare(tmp_path, monkeypatch)
+
+    code = main(["--model", "freeproxy/giga-ultra"])
+
+    assert code == 0
+    assert calls["file"] == "/usr/bin/opencode"
+    args = calls["args"]
+    assert isinstance(args, list)
+    assert args[0] == "/usr/bin/opencode"
+    assert "--standalone" in args
+    assert args[args.index("--model") + 1] == "freeproxy/giga-ultra"
+    env = calls["env"]
+    assert isinstance(env, dict)
+    assert env[KEY_ENV_NAME] == KEY
+    # The parent process must not be mutated.
+    assert KEY_ENV_NAME not in os.environ
+
+
+def test_no_standalone_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _prepare(tmp_path, monkeypatch)
+
+    code = main(["--no-standalone", "--dry-run"])
+
+    assert code == 0
+    assert "args" not in calls
+    assert "--standalone" not in capsys.readouterr().out
+
+
+def test_missing_key_fails_without_exec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _prepare(tmp_path, monkeypatch)
+    monkeypatch.delenv("FP_API_KEYS")
+
+    code = main([])
+
+    assert code == 1
+    assert "args" not in calls
+    captured = capsys.readouterr()
+    assert "FP_API_KEYS" in captured.err
+
+
+def test_gateway_down_fails_without_exec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _prepare(tmp_path, monkeypatch, handler=_down_handler)
+
+    code = main([])
+
+    assert code == 1
+    assert "args" not in calls
+    captured = capsys.readouterr()
+    assert "not reachable" in captured.err
+    assert "uv run freeproxy" in captured.err
+    assert KEY not in captured.out + captured.err
+
+
+def test_models_401_reports_key_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _prepare(tmp_path, monkeypatch, handler=_gateway_handler(models_status=401))
+
+    code = main([])
+
+    assert code == 1
+    assert "args" not in calls
+    captured = capsys.readouterr()
+    assert "401" in captured.err
+    assert "FP_API_KEYS" in captured.err
+    assert KEY not in captured.out + captured.err
+
+
+def test_missing_binary_fails_without_exec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _prepare(tmp_path, monkeypatch, binary=None)
+
+    code = main([])
+
+    assert code == 1
+    assert "args" not in calls
+    captured = capsys.readouterr()
+    assert "opencode" in captured.err
+    assert "PATH" in captured.err
+
+
+# ---------------------------------------------------------------------------
+# Config
+
+
+def test_config_absent_copies_example(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _prepare(tmp_path, monkeypatch)
+
+    code = main([])
+
+    assert code == 0
+    target = tmp_path / "opencode.jsonc"
+    assert target.read_text(encoding="utf-8") == EXAMPLE_TEXT
+    assert "Copied" in capsys.readouterr().out
+
+
+def test_config_present_is_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _prepare(tmp_path, monkeypatch)
+    target = tmp_path / "opencode.jsonc"
+    target.write_text("existing", encoding="utf-8")
+
+    code = main([])
+
+    assert code == 0
+    assert target.read_text(encoding="utf-8") == "existing"
+    assert "Copied" not in capsys.readouterr().out
+
+
+def test_force_backs_up_and_overwrites(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _prepare(tmp_path, monkeypatch)
+    target = tmp_path / "opencode.jsonc"
+    target.write_text("existing", encoding="utf-8")
+
+    code = main(["--force"])
+
+    assert code == 0
+    assert target.read_text(encoding="utf-8") == EXAMPLE_TEXT
+    backups = list(tmp_path.glob("opencode.jsonc.bak-*"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == "existing"
+    out = capsys.readouterr().out
+    assert "Backed up" in out
+    assert "Copied" in out
+
+
+# ---------------------------------------------------------------------------
+# Dry run, usage and passthrough
+
+
+def test_dry_run_does_not_exec_and_hides_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _prepare(tmp_path, monkeypatch)
+
+    code = main(["--dry-run", "--model", "freeproxy/giga-ultra"])
+
+    assert code == 0
+    assert "args" not in calls
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert KEY_ENV_NAME in output
+    assert "<set>" in output
+    assert "--standalone" in output
+    assert "freeproxy/giga-ultra" in output
+    assert KEY not in output
+
+
+def test_passthrough_after_double_dash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _prepare(tmp_path, monkeypatch)
+
+    code = main(["--dry-run", "--", "--verbose", "build"])
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert out.rstrip().endswith("--verbose build")
+    assert "--standalone" in out
+
+
+def test_base_url_with_userinfo_is_usage_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _prepare(tmp_path, monkeypatch)
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(["--base-url", "http://user:pass@127.0.0.1:8080/v1"])
+
+    assert excinfo.value.code == 2
+    assert "args" not in calls
+    captured = capsys.readouterr()
+    assert "credentials" in captured.err
+    assert "user:pass@127.0.0.1" not in captured.out + captured.err
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("http://127.0.0.1:8080", "http://127.0.0.1:8080/v1"),
+        ("http://127.0.0.1:8080/", "http://127.0.0.1:8080/v1"),
+        ("http://127.0.0.1:8080/v1", "http://127.0.0.1:8080/v1"),
+        ("http://127.0.0.1:8080/v1/", "http://127.0.0.1:8080/v1"),
+        ("https://gw.example", "https://gw.example/v1"),
+        ("http://[::1]:8080/v1", "http://[::1]:8080/v1"),
+    ],
+)
+def test_base_url_normalisation(value: str, expected: str) -> None:
+    assert normalise_base_url(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "ftp://127.0.0.1:8080/v1",
+        "http://user:pass@127.0.0.1:8080/v1",
+        "http://127.0.0.1:8080/other",
+        "http://127.0.0.1:8080/v1?x=1",
+        "http://127.0.0.1:8080/v1#frag",
+        "http://127.0.0.1:notaport/v1",
+    ],
+)
+def test_base_url_rejects_invalid(value: str) -> None:
+    with pytest.raises(ValueError):
+        normalise_base_url(value)
+
+
+def test_anonymous_mode_uses_placeholder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _prepare(tmp_path, monkeypatch, handler=_gateway_handler(expected_key="local"))
+    monkeypatch.delenv("FP_API_KEYS")
+    monkeypatch.setenv("FP_ALLOW_ANONYMOUS", "true")
+
+    code = main(["--dry-run"])
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "anonymous" in out
+    assert KEY not in out
+
+
+def test_example_path_finds_repo_example() -> None:
+    path = opencode._example_path()
+    assert path is not None
+    assert path.name == "opencode.jsonc"

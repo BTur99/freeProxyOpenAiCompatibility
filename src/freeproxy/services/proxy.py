@@ -15,6 +15,8 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from ..config import Settings, is_safe_model_id
 from ..errors import (
+    MODEL_NOT_FOUND_HINT,
+    PROVIDER_NOT_FOUND_HINT,
     GatewayBusy,
     InvalidRequest,
     ProviderBusy,
@@ -625,6 +627,18 @@ class ProxyService:
                     "provider": target.provider_id,
                 }
             }
+        error = content.get("error")
+        if status_code == 404 and isinstance(error, dict):
+            code = error.get("code")
+            hint = PROVIDER_NOT_FOUND_HINT if code == "provider_not_found" else None
+            if hint is None and code in {
+                "model_not_found",
+                "invalid_model",
+                f"upstream_http_{status_code}",
+            }:
+                hint = MODEL_NOT_FOUND_HINT
+            if hint is not None:
+                error.setdefault("hint", hint)
         headers = self._response_headers(target, request_id, limits, target_index, stream=False)
         headers["X-FreeProxy-Upstream-Status"] = str(status_code)
         return JSONResponse(content=content, status_code=status_code, headers=headers)

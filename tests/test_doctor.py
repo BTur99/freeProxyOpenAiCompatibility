@@ -1,0 +1,672 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import httpx
+import pytest
+
+from freeproxy import doctor
+from freeproxy.doctor import ERROR, OK, WARN, main, run_checks, summarize
+
+KEY = "client-key-0123456789abcdef"
+ADMIN = "admin-key-0123456789abcdefgh"
+
+TEST_CA_PEM = """-----BEGIN CERTIFICATE-----
+MIIDHzCCAgegAwIBAgIUbnRKhqGvVWV0pF2CfrMbgaxO6YwwDQYJKoZIhvcNAQEL
+BQAwHzEdMBsGA1UEAwwURnJlZVByb3h5QVBJIFRlc3QgQ0EwHhcNMjYxMTI5MDgw
+NzI0WhcNMzYxMTI2MDgwNzI0WjAfMR0wGwYDVQQDDBRGcmVlUHJveHlBUEkgVGVz
+dCBDQTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAL1IIXo5y0LBo7VV
+HhaqJWZFMYN4EUPGSZgiDZp5Xdt7r4Yx5IEnG0gtI6JN61B8ijvy2zbdycVwqjIe
+X17codrs+WJz5j9p8I78QsIAg4EmwCOY9jQDmEVLE0L/d+HXgBgiNhiC3YLqb+DK
+AZ09meHkD7XX/GwiviQEJKZ7FRNDT5PKiPeo5aE8qGZUfdcmYKO/vy7YNy6KG6+c
+rr0Y+fa+Mb4sjBBA5zRCeOx0D3UBSvhtjE8MPvhQJUbl1mpEaon56/d9FX+iBHGx
+EwfHGLaRwNN4ckLWiMWZytIswVYD92SFvKfXdH2/SAdED0e0ByXj+5gJj9jKK3sn
+nRc0mDUCAwEAAaNTMFEwHQYDVR0OBBYEFBJNTnQqhv2Eyuib5vsEWs33eMCdMB8G
+A1UdIwQYMBaAFBJNTnQqhv2Eyuib5vsEWs33eMCdMA8GA1UdEwEB/wQFMAMBAf8w
+DQYJKoZIhvcNAQELBQADggEBAFRDlN1WeyMGAhCyYlSw2E9IFTKE0vpd1GLQb7ZK
+h9m0oig/nJya5HwS2wT4svXtEUA1J0yaG6eDzQ9ZbCMwbiNXGZRJf3gP1yYWXY0z
+SfcRWZStEmGsULxTQboF1PX1pyBz3Ojyw4mk4GWRhb6vM62RfolJI9M8jHqToH5D
+kQsjWulZArMF01pCzSAJ2e/R1dQiNc9uYn9+WkhD1vaI5168D6iJNNN65Hn1pbKF
+UDbdm9TEAjsCcBRHBLQvYHjH0UNyk0wyY3V7DmxzO5uL11fcWKJO4l5vfTxrIz0G
+jDXrPSMMtyThDRURbLJvocoixlcYlFRWH2JTfweQyWSTiWw=
+-----END CERTIFICATE-----
+"""
+
+
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in list(os.environ):
+        if name.startswith(("FP_", "GIGA_")):
+            monkeypatch.delenv(name, raising=False)
+
+
+def _write_env(root: Path, values: dict[str, str]) -> Path:
+    path = root / ".env"
+    path.write_text("".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
+def _write_providers(root: Path, *, enabled: bool = True) -> Path:
+    config = {
+        "version": 1,
+        "providers": [
+            {
+                "id": "deepseek",
+                "name": "DeepSeek native",
+                "base_url": "http://deepseek.native",
+                "auth_mode": "none",
+                "auth_required": False,
+                "native": "deepseek",
+                "prefix": "deepseek",
+                "enabled": enabled,
+                "models": ["deepseek-chat"],
+                "default_model": "deepseek-chat",
+            }
+        ],
+        "aliases": {"auto": ["deepseek/deepseek-chat"]},
+    }
+    path = root / "config" / "providers.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(config), encoding="utf-8")
+    return path
+
+
+def _write_store(
+    root: Path,
+    *,
+    provider: str = "deepseek",
+    token: str = "t" * 48,
+    expires_at: int | None = None,
+    cookies: bool = True,
+) -> Path:
+    entry: dict[str, object] = {"token": token, "updated_at": "2026-01-01T00:00:00Z"}
+    if expires_at is not None:
+        entry["expires_at"] = expires_at
+    if cookies:
+        entry["cookies"] = [{"name": "session", "value": "cookie-secret-value"}]
+    path = root / "secrets" / "tokens.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"version": 1, "providers": {provider: entry}}),
+        encoding="utf-8",
+    )
+    path.chmod(0o600)
+    return path
+
+
+def _setup(
+    root: Path,
+    *,
+    api_keys: str = KEY,
+    admin_key: str = ADMIN,
+    store: bool = True,
+    providers: bool = True,
+    extra: dict[str, str] | None = None,
+) -> Path:
+    providers_path = _write_providers(root) if providers else root / "config" / "providers.json"
+    if store:
+        _write_store(root)
+    values = {
+        "FP_API_KEYS": api_keys,
+        "FP_ADMIN_API_KEY": admin_key,
+        "FP_PROVIDERS_FILE": str(providers_path),
+        "FP_AUTH_STORE_PATH": str(root / "secrets" / "tokens.json"),
+        "FP_HOST": "127.0.0.1",
+        "FP_PORT": "18080",
+    }
+    if extra:
+        values.update(extra)
+    return _write_env(root, values)
+
+
+def _run(root: Path, **kwargs: object):
+    return run_checks(include_network=False, cwd=root, **kwargs)
+
+
+def _messages(findings, level=None) -> str:
+    return "\n".join(
+        f"{item.level} {item.check} {item.message} {item.hint or ''}"
+        for item in findings
+        if level is None or item.level == level
+    )
+
+
+def test_clean_setup_exits_zero_without_errors(tmp_path: Path) -> None:
+    _setup(tmp_path)
+    findings = _run(tmp_path)
+    assert summarize(findings)["error"] == 0
+    assert any(item.level == OK and item.check == "settings" for item in findings)
+    assert any(item.level == OK and "client API key" in item.message for item in findings)
+    assert not [item for item in findings if item.check == "gateway"]
+
+
+def test_env_permissions_warn(tmp_path: Path) -> None:
+    env_path = _setup(tmp_path)
+    env_path.chmod(0o644)
+    findings = _run(tmp_path)
+    assert ".env mode is 0644" in _messages(findings, WARN)
+
+
+def test_parent_repo_env_warns_with_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+    (repo / ".env").write_text("FP_API_KEYS=parent-key-0123456789abcdef\n", encoding="utf-8")
+    child = repo / "sub"
+    child.mkdir()
+    providers_path = _write_providers(tmp_path)
+
+    monkeypatch.setenv("FP_API_KEYS", KEY)
+    monkeypatch.setenv("FP_ADMIN_API_KEY", ADMIN)
+    monkeypatch.setenv("FP_PROVIDERS_FILE", str(providers_path))
+    monkeypatch.setenv("FP_AUTH_STORE_PATH", str(tmp_path / "secrets" / "tokens.json"))
+    _write_store(tmp_path)
+
+    findings = _run(child)
+    warnings = _messages(findings, WARN)
+    assert str(repo / ".env") in warnings
+    assert "current working directory" in warnings
+
+
+def test_placeholder_key_warns(tmp_path: Path) -> None:
+    _setup(tmp_path, api_keys="replace-with-a-long-random-key-0123456789")
+    findings = _run(tmp_path)
+    assert "placeholder" in _messages(findings, WARN)
+
+
+def test_short_key_warns_even_when_settings_fails(tmp_path: Path) -> None:
+    _setup(tmp_path, api_keys="shortkey123")
+    findings = _run(tmp_path)
+    assert "too short" in _messages(findings, WARN)
+    assert any(item.level == ERROR and item.check == "settings" for item in findings)
+
+
+def test_duplicate_keys_warn(tmp_path: Path) -> None:
+    _setup(tmp_path, api_keys=f"{KEY},{KEY}")
+    findings = _run(tmp_path)
+    assert "Duplicate client API keys" in _messages(findings, WARN)
+
+
+def test_anonymous_access_warns(tmp_path: Path) -> None:
+    _setup(tmp_path, api_keys="", extra={"FP_ALLOW_ANONYMOUS": "true"})
+    findings = _run(tmp_path)
+    assert "Anonymous access is enabled" in _messages(findings, WARN)
+
+
+def test_missing_auth_store_warns_with_login_hint(tmp_path: Path) -> None:
+    _setup(tmp_path, store=False)
+    findings = _run(tmp_path)
+    warnings = _messages(findings, WARN)
+    assert "Auth store not found" in warnings
+    assert "uv run freeproxy-auth login" in warnings
+
+
+def test_expired_token_warns_with_login_hint(tmp_path: Path) -> None:
+    _setup(tmp_path, store=False)
+    _write_store(tmp_path, expires_at=1)
+    findings = _run(tmp_path)
+    warnings = _messages(findings, WARN)
+    assert "expired" in warnings
+    assert "uv run freeproxy-auth login deepseek" in warnings
+
+
+def test_gigachat_credentials_without_ca_is_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path)
+    monkeypatch.setenv("GIGA_AUTH_KEY", "fake-giga-auth-key")
+    findings = _run(tmp_path)
+    errors = [item for item in findings if item.level == ERROR and item.check == "gigachat"]
+    assert errors
+    assert "GIGA_CA_BUNDLE" in errors[0].message
+    assert "ca install" in (errors[0].hint or "")
+
+
+def test_gigachat_loadable_ca_is_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup(tmp_path)
+    ca_path = tmp_path / "sber-ca.pem"
+    ca_path.write_text(TEST_CA_PEM, encoding="utf-8")
+    monkeypatch.setenv("GIGA_AUTH_KEY", "fake-giga-auth-key")
+    monkeypatch.setenv("GIGA_CA_BUNDLE", str(ca_path))
+    findings = _run(tmp_path)
+    assert not [item for item in findings if item.level == ERROR and item.check == "gigachat"]
+    assert any(item.level == OK and "loads" in item.message for item in findings)
+
+
+def test_gigachat_verify_disabled_warns_not_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path)
+    monkeypatch.setenv("GIGA_AUTH_KEY", "fake-giga-auth-key")
+    monkeypatch.setenv("GIGA_VERIFY_SSL", "false")
+    findings = _run(tmp_path)
+    assert not [item for item in findings if item.level == ERROR and item.check == "gigachat"]
+    assert "verification is disabled" in _messages(findings, WARN)
+
+
+def test_browser_missing_warns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup(tmp_path)
+    monkeypatch.setattr(doctor, "PLAYWRIGHT_CACHE_DIR", tmp_path / "pw-cache")
+    monkeypatch.setattr(doctor, "GOOGLE_CHROME_PATH", tmp_path / "missing-chrome")
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: False)
+    findings = _run(tmp_path)
+    warnings = _messages(findings, WARN)
+    assert "playwright" in warnings
+    assert "playwright install chromium" in warnings
+
+
+def test_chrome_channel_missing_warns_about_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path, extra={"FP_AUTH_BROWSER_CHANNEL": "chrome"})
+    cache = tmp_path / "pw-cache"
+    (cache / "chromium-1234").mkdir(parents=True)
+    monkeypatch.setattr(doctor, "PLAYWRIGHT_CACHE_DIR", cache)
+    monkeypatch.setattr(doctor, "GOOGLE_CHROME_PATH", tmp_path / "missing-chrome")
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+    findings = _run(tmp_path)
+    assert "falls back to bundled Chromium" in _messages(findings, WARN)
+
+
+def test_invalid_providers_config_is_error(tmp_path: Path) -> None:
+    _setup(tmp_path, providers=False)
+    bad = tmp_path / "config" / "providers.json"
+    bad.parent.mkdir(parents=True, exist_ok=True)
+    bad.write_text("{not-json", encoding="utf-8")
+    findings = _run(tmp_path)
+    errors = [item for item in findings if item.level == ERROR and item.check == "providers"]
+    assert errors
+    assert "invalid" in errors[0].message.lower()
+
+
+def test_non_utf8_env_file_is_graceful(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _setup(tmp_path)
+    (tmp_path / ".env").write_bytes(b"FP_API_KEYS=key-\xff\n")
+    monkeypatch.chdir(tmp_path)
+
+    code = main(["--json", "--no-network"])
+    output = capsys.readouterr().out
+    assert "Traceback" not in output
+    data = json.loads(output)
+    assert code == 1
+    errors = [
+        item for item in data["findings"] if item["level"] == ERROR and item["check"] == "settings"
+    ]
+    assert errors
+    assert "UTF-8" in errors[0]["message"]
+
+
+@pytest.mark.skipif(
+    getattr(os, "geteuid", lambda: 1)() == 0,
+    reason="root can read files with mode 000",
+)
+def test_unreadable_env_file_is_graceful(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env_path = _setup(tmp_path)
+    env_path.chmod(0o000)
+    monkeypatch.chdir(tmp_path)
+
+    code = main(["--json", "--no-network"])
+    output = capsys.readouterr().out
+    assert "Traceback" not in output
+    data = json.loads(output)
+    assert code == 1
+    errors = [
+        item for item in data["findings"] if item["level"] == ERROR and item["check"] == "settings"
+    ]
+    assert errors
+    assert "Permission denied" in errors[0]["message"]
+
+
+def test_non_utf8_providers_config_is_graceful(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _setup(tmp_path)
+    (tmp_path / "config" / "providers.json").write_bytes(b'{"version": 1, "providers": [\xff]}')
+    monkeypatch.chdir(tmp_path)
+
+    code = main(["--json", "--no-network"])
+    output = capsys.readouterr().out
+    assert "Traceback" not in output
+    data = json.loads(output)
+    assert code == 1
+    errors = [
+        item for item in data["findings"] if item["level"] == ERROR and item["check"] == "providers"
+    ]
+    assert errors
+    assert "UTF-8" in errors[0]["message"]
+
+
+def _client_for(handler) -> httpx.Client:
+    return httpx.Client(
+        transport=httpx.MockTransport(handler),
+        timeout=1.0,
+        follow_redirects=False,
+        trust_env=False,
+    )
+
+
+def test_gateway_down_warns_and_reports_free_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    monkeypatch.setattr(doctor, "_new_client", lambda: _client_for(handler))
+    monkeypatch.setattr(doctor, "_port_is_free", lambda host, port: True)
+    findings = run_checks(include_network=True, cwd=tmp_path)
+    warnings = _messages(findings, WARN)
+    assert "not reachable" in warnings
+    assert "uv run freeproxy" in warnings
+    assert any(item.level == OK and "Port 18080 is free" in item.message for item in findings)
+    assert not [item for item in findings if item.level == ERROR]
+
+
+def test_gateway_up_reports_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup(tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/readyz":
+            return httpx.Response(200, json={"status": "ready", "providers": {}})
+        if request.url.path == "/v1/models":
+            assert request.headers["authorization"] == f"Bearer {KEY}"
+            return httpx.Response(200, json={"object": "list", "data": [{"id": "auto"}]})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(doctor, "_new_client", lambda: _client_for(handler))
+    findings = run_checks(include_network=True, cwd=tmp_path)
+    assert not [item for item in findings if item.level == ERROR]
+    assert any(item.level == OK and "1 model(s)" in item.message for item in findings)
+
+
+def test_gateway_401_on_models_is_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup(tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/readyz":
+            return httpx.Response(200, json={"status": "ready", "providers": {}})
+        return httpx.Response(401, json={"error": {"code": "invalid_api_key"}})
+
+    monkeypatch.setattr(doctor, "_new_client", lambda: _client_for(handler))
+    findings = run_checks(include_network=True, cwd=tmp_path)
+    errors = [item for item in findings if item.level == ERROR and item.check == "gateway"]
+    assert errors
+    assert "FP_API_KEYS" in (errors[0].hint or "")
+
+
+def test_readyz_503_warns_with_secret_free_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/readyz":
+            return httpx.Response(
+                503,
+                json={
+                    "status": "not_ready",
+                    "providers": {"deepseek": {"ok": False}, "qwen": {"ok": True}},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"object": "list", "data": []},
+        )
+
+    monkeypatch.setattr(doctor, "_new_client", lambda: _client_for(handler))
+    findings = run_checks(include_network=True, cwd=tmp_path)
+    warnings = _messages(findings, WARN)
+    assert "GET /readyz -> 503" in warnings
+    assert "not ready: deepseek" in warnings
+    assert not [item for item in findings if item.level == ERROR]
+
+
+def test_json_shape_and_exit_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _setup(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    code = main(["--json", "--no-network"])
+    output = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert isinstance(output["findings"], list)
+    assert set(output["summary"]) == {"ok", "warn", "error"}
+    assert output["summary"]["error"] == 0
+
+    (tmp_path / "config" / "providers.json").write_text("{not-json", encoding="utf-8")
+    code = main(["--json", "--no-network"])
+    output = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert output["summary"]["error"] >= 1
+
+
+def test_invalid_port_is_error_without_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _setup(tmp_path, extra={"FP_PORT": "99999"})
+
+    findings = run_checks(include_network=True, cwd=tmp_path)
+    errors = [item for item in findings if item.level == ERROR and "FP_PORT" in item.message]
+    assert errors
+    assert not [item for item in findings if item.check == "gateway"]
+
+    monkeypatch.chdir(tmp_path)
+    code = main(["--json"])
+    output = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert output["summary"]["error"] >= 1
+    assert any("FP_PORT" in item["message"] for item in output["findings"])
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["x:y", "http://127.0.0.1", "127.0.0.1:8080", "127.0.0.1/path", "host/path"],
+)
+def test_invalid_host_is_error_without_traceback(
+    tmp_path: Path, host: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _setup(tmp_path, extra={"FP_HOST": host})
+
+    findings = run_checks(include_network=True, cwd=tmp_path)
+    errors = [item for item in findings if item.level == ERROR and "FP_HOST" in item.message]
+    assert errors
+    assert not [item for item in findings if item.check == "gateway"]
+
+    monkeypatch.chdir(tmp_path)
+    code = main(["--json"])
+    output = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert any("FP_HOST" in item["message"] for item in output["findings"])
+
+
+class _BusySocket:
+    """Stand-in socket whose bind always reports the port as taken."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        pass
+
+    def __enter__(self) -> _BusySocket:
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+    def setsockopt(self, *args: object, **kwargs: object) -> None:
+        pass
+
+    def bind(self, address: object) -> None:
+        raise OSError("address already in use")
+
+
+def test_bind_target_validation_accepts_ipv6_brackets_and_wildcards() -> None:
+    assert doctor._clean_host("[::1]") == ("[::1]", None)
+    assert doctor._clean_host("0.0.0.0") == ("0.0.0.0", None)
+    assert doctor._clean_host("")[0] is None
+    assert doctor._clean_port("18080") == (18080, None)
+    assert doctor._clean_port("0")[0] is None
+    assert doctor._clean_port("abc")[0] is None
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["::1", "fe80::1", "2001:db8::1", "::", "0.0.0.0", "*", "localhost"],
+)
+def test_clean_host_accepts_ip_literals_and_hostnames(host: str) -> None:
+    assert doctor._clean_host(host) == (host, None)
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["x:y", "127.0.0.1:8080", "http://127.0.0.1", "host/path", "[not-an-ip]"],
+)
+def test_clean_host_rejects_urls_paths_and_ports(host: str) -> None:
+    cleaned, error = doctor._clean_host(host)
+    assert cleaned is None
+    assert error
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["::1", "fe80::1", "[::1]", "::", "0.0.0.0", "*", "localhost"],
+)
+def test_valid_host_produces_no_env_error(tmp_path: Path, host: str) -> None:
+    _setup(tmp_path, extra={"FP_HOST": host})
+    findings = _run(tmp_path)
+    errors = [item for item in findings if item.level == ERROR and "FP_HOST" in item.message]
+    assert not errors
+    assert any(item.level == OK and "Gateway bind" in item.message for item in findings)
+
+
+def test_gateway_probe_brackets_bare_ipv6(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup(tmp_path, extra={"FP_HOST": "::1"})
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/readyz":
+            return httpx.Response(200, json={"status": "ready", "providers": {}})
+        return httpx.Response(200, json={"object": "list", "data": []})
+
+    monkeypatch.setattr(doctor, "_new_client", lambda: _client_for(handler))
+    findings = run_checks(include_network=True, cwd=tmp_path)
+    assert seen
+    assert seen[0].startswith("http://[::1]:18080/health")
+    assert not [item for item in findings if item.level == ERROR]
+
+
+def test_busy_port_warns_without_crash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup(tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    monkeypatch.setattr(doctor, "_new_client", lambda: _client_for(handler))
+    monkeypatch.setattr(doctor.socket, "socket", _BusySocket)
+    findings = run_checks(include_network=True, cwd=tmp_path)
+    warnings = _messages(findings, WARN)
+    assert "already in use" in warnings
+    assert not [item for item in findings if item.level == ERROR]
+
+
+def test_missing_auth_store_emits_single_warn(tmp_path: Path) -> None:
+    _setup(tmp_path, store=False)
+    findings = _run(tmp_path)
+    store_findings = [item for item in findings if item.check == "auth-store"]
+    assert len(store_findings) == 1
+    assert store_findings[0].level == WARN
+    assert "Auth store not found" in store_findings[0].message
+    assert not [item for item in findings if "no token" in item.message]
+    assert not [item for item in findings if "no usable token" in item.message]
+
+
+def test_invalid_auth_store_json_warns_once(tmp_path: Path) -> None:
+    _setup(tmp_path, store=False)
+    path = tmp_path / "secrets" / "tokens.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not-json", encoding="utf-8")
+
+    findings = _run(tmp_path)
+    store_findings = [item for item in findings if item.check == "auth-store"]
+    assert len(store_findings) == 1
+    assert store_findings[0].level == WARN
+    assert "not readable" in store_findings[0].message
+    assert not [item for item in findings if item.level == ERROR]
+
+
+def test_parent_env_outside_repo_root_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".env").write_text("FP_API_KEYS=parent-key-0123456789abcdef\n", encoding="utf-8")
+    child = home / "project"
+    child.mkdir()
+
+    providers_path = _write_providers(tmp_path)
+    monkeypatch.setenv("FP_API_KEYS", KEY)
+    monkeypatch.setenv("FP_ADMIN_API_KEY", ADMIN)
+    monkeypatch.setenv("FP_PROVIDERS_FILE", str(providers_path))
+    monkeypatch.setenv("FP_AUTH_STORE_PATH", str(tmp_path / "secrets" / "tokens.json"))
+    _write_store(tmp_path)
+
+    findings = _run(child)
+    messages = _messages(findings)
+    assert str(home / ".env") not in messages
+    assert "No .env in" in messages
+
+
+def test_cli_no_network_skips_gateway_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _setup(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    code = main(["--json", "--no-network"])
+    output = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert not [item for item in output["findings"] if item["check"] == "gateway"]
+
+
+def test_settings_error_keeps_actionable_hint(tmp_path: Path) -> None:
+    _setup(tmp_path, api_keys="")
+    findings = _run(tmp_path)
+    errors = [item for item in findings if item.level == ERROR and item.check == "settings"]
+    assert errors
+    message = errors[0].message
+    assert "FP_API_KEYS" in message
+    assert "Generate one" in message
+    assert "token_urlsafe" in message
+
+
+def test_output_never_contains_secret_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    secret_key = "client-secret-sentinel-0123456789"
+    secret_admin = "admin-secret-sentinel-0123456789"
+    secret_giga = "giga-secret-sentinel"
+    secret_token = "token-secret-sentinel-0123456789"
+    _setup(tmp_path, api_keys=secret_key, admin_key=secret_admin)
+    _write_store(tmp_path, token=secret_token)
+    monkeypatch.setenv("GIGA_AUTH_KEY", secret_giga)
+    monkeypatch.chdir(tmp_path)
+
+    code = main(["--json", "--no-network"])
+    output = capsys.readouterr().out
+    assert code == 1  # missing GIGA_CA_BUNDLE is an ERROR
+    for secret in (secret_key, secret_admin, secret_giga, secret_token, "cookie-secret-value"):
+        assert secret not in output

@@ -24,6 +24,23 @@ uv run freeproxy
 подтверждения, затем сохраняет токены в `secrets/tokens.json`. Подробно:
 [auth.md](auth.md).
 
+## Модели и alias'ы
+
+Список моделей, префиксов и alias'ов без догадок:
+
+```bash
+uv run freeproxy-models              # локальный конфиг + /v1/models шлюза
+uv run freeproxy-models --json       # для скриптов
+uv run freeproxy-models --no-network # без HTTP
+uv run freeproxy-models --provider glm
+uv run freeproxy-models --aliases
+```
+
+Команда не печатает значения ключей. Если шлюз недоступен, она показывает
+локальный конфиг и примечание. Exit code: `0` — успех, `1` — ошибка
+настроек/`config/providers.json`, `2` — неверные аргументы. Подробнее:
+[README](../README.md#модели-и-aliasы).
+
 ## GLM / Z.AI
 
 `src/freeproxy/native/glm.py`:
@@ -255,6 +272,22 @@ root, затем sub) и укажите путь:
 GIGA_CA_BUNDLE=/path/to/russian-trusted-ca-bundle.pem
 ```
 
+Быстрый путь через UX-команды:
+
+```bash
+uv run freeproxy-ca install
+uv run freeproxy-ca check --json
+export GIGA_CA_BUNDLE="$PWD/secrets/certs/giga-ca-bundle.pem"
+```
+
+`install` скачивает root и sub CA с `gu-st.ru`, валидирует каждый PEM через
+`ssl.create_default_context`, пишет файлы атомарно с правами `600` и печатает
+готовую строку `GIGA_CA_BUNDLE=...`. Без `--force` существующие файлы не
+перезаписываются; с `--force` рядом остаётся бэкап `.bak-YYYYmmdd-HHMMSS`.
+`freeproxy-up` делает это автоматически, если GigaChat-креды заданы, а bundle
+отсутствует или не загружается; при `GIGA_VERIFY_SSL=false` установка
+пропускается.
+
 `GIGA_VERIFY_SSL=false` отключает проверку сертификата (адаптер пишет
 предупреждение), но это небезопасно и не рекомендуется. Файл CA держите вне
 репозитория.
@@ -306,7 +339,6 @@ GIGA_CA_BUNDLE=/path/to/russian-trusted-ca-bundle.pem
 - Список моделей статический: адаптер не запрашивает каталог у upstream.
 - Vision/файлы не конвертируются: тело уходит как есть, поэтому поддержка
   зависит от модели и формата запроса.
-
 ## Конфигурация
 
 ```json

@@ -1,0 +1,389 @@
+"""Launcher that wires FreeProxyAPI into OpenCode.
+
+The launcher checks the running gateway, makes sure a project ``opencode.jsonc``
+exists, exports the first client API key into the child environment and then
+replaces itself with the OpenCode process. It never prints key values: the
+dry run only reports the environment variable name and a redacted marker.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shlex
+import shutil
+import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
+from pydantic import ValidationError
+
+from .config import Settings
+
+CONFIG_NAME = "opencode.jsonc"
+EXAMPLE_RELATIVE = Path("examples") / CONFIG_NAME
+KEY_ENV_NAME = "FREEPROXY_API_KEY"
+# OpenCode needs a non-empty value even when the gateway runs anonymously.
+ANONYMOUS_KEY = "local"
+_NETWORK_TIMEOUT_SECONDS = 3.0
+_WILDCARD_HOSTS = {"0.0.0.0", "::", "*"}
+
+MISSING_KEY_HINT = (
+    "Set FP_API_KEYS in .env (generate one with "
+    '`uv run python -c "import secrets; print(secrets.token_urlsafe(32))"`), '
+    "or set FP_ALLOW_ANONYMOUS=true for a loopback-only test instance."
+)
+INSTALL_HINT = (
+    "Install OpenCode V2 (https://opencode.ai/docs/) and make sure the `opencode` "
+    "binary is on PATH."
+)
+
+
+class OpenCodeError(Exception):
+    """A launcher problem with a user-facing message and optional hint."""
+
+    def __init__(self, message: str, hint: str | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.hint = hint
+
+
+def normalise_base_url(value: str) -> str:
+    """Validate a gateway base URL and return it with an explicit ``/v1`` path."""
+    text = value.strip()
+    parts = urlsplit(text)
+    if parts.scheme not in {"http", "https"} or not parts.netloc:
+        raise ValueError("base URL must be an absolute http(s) URL")
+    # Never echo userinfo: credentials in --base-url would leak into the output.
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise ValueError("base URL must not contain credentials (user:pass@host)")
+    if parts.query or parts.fragment:
+        raise ValueError("base URL must not contain a query or fragment")
+    path = parts.path.rstrip("/")
+    if path not in {"", "/v1"}:
+        raise ValueError("base URL path must be /v1 (or empty)")
+    try:
+        _ = parts.port
+    except ValueError:
+        raise ValueError("base URL has an invalid port") from None
+    host = parts.hostname
+    if not host or any(ch.isspace() for ch in host):
+        raise ValueError("base URL must contain a valid host")
+    return f"{parts.scheme}://{parts.netloc}/v1"
+
+
+def _base_url_argument(value: str) -> str:
+    try:
+        return normalise_base_url(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _gateway_base(settings: Settings) -> str:
+    host = settings.host.strip() or "127.0.0.1"
+    if host in _WILDCARD_HOSTS:
+        host = "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{settings.port}/v1"
+
+
+def _load_settings() -> Settings:
+    try:
+        return Settings()
+    except ValidationError as exc:
+        errors = exc.errors()
+        joined = " ".join(str(error.get("msg", "")) for error in errors)
+        if "Client authentication is not configured" in joined or "FP_API_KEYS is empty" in joined:
+            raise OpenCodeError(
+                "no client API key is configured (FP_API_KEYS is empty and "
+                "FP_ALLOW_ANONYMOUS is false).",
+                MISSING_KEY_HINT,
+            ) from None
+        first = errors[0] if errors else {}
+        location = ".".join(str(part) for part in first.get("loc", ())) or "settings"
+        message = str(first.get("msg", "invalid value"))
+        raise OpenCodeError(
+            f"cannot load settings ({location}: {message}).",
+            "Fix the listed FP_* values in .env, then retry.",
+        ) from None
+    except (OSError, UnicodeError) as exc:
+        raise OpenCodeError(
+            "cannot read .env while loading settings.",
+            f"Check the file permissions and encoding ({type(exc).__name__}).",
+        ) from None
+
+
+def _client_key(settings: Settings) -> tuple[str, bool]:
+    """Return (key for the child environment, whether it is a real client key)."""
+    keys = settings.api_key_list
+    if keys:
+        return keys[0], True
+    if settings.allow_anonymous:
+        return ANONYMOUS_KEY, False
+    raise OpenCodeError(
+        "no client API key is configured (FP_API_KEYS is empty and FP_ALLOW_ANONYMOUS is false).",
+        MISSING_KEY_HINT,
+    )
+
+
+def _new_client() -> httpx.Client:
+    return httpx.Client(
+        timeout=_NETWORK_TIMEOUT_SECONDS,
+        follow_redirects=False,
+        trust_env=False,
+    )
+
+
+def _gateway_problem(base_url: str, api_key: str) -> tuple[str, str] | None:
+    """Probe the gateway; return (message, hint) when it is not usable."""
+    parts = urlsplit(base_url)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    down_hint = "Start it with `uv run freeproxy` from the project root that has .env."
+
+    try:
+        with _new_client() as client:
+            try:
+                health = client.get(f"{origin}/health")
+            except (httpx.HTTPError, httpx.InvalidURL, ValueError, OSError, UnicodeError):
+                return f"gateway is not reachable at {origin}.", down_hint
+            if not 200 <= health.status_code < 300:
+                return (
+                    f"GET {origin}/health -> {health.status_code}.",
+                    down_hint,
+                )
+
+            try:
+                models = client.get(
+                    f"{base_url}/models",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                )
+            except (httpx.HTTPError, httpx.InvalidURL, ValueError, OSError, UnicodeError):
+                return f"GET {base_url}/models failed.", "Check the gateway logs."
+            if models.status_code in {401, 403}:
+                return (
+                    f"GET {base_url}/models -> {models.status_code}: the running gateway "
+                    "does not accept the configured client key.",
+                    "Make FP_API_KEYS match the key OpenCode sends and restart freeproxy "
+                    "(a running gateway keeps its old key).",
+                )
+            if not 200 <= models.status_code < 300:
+                return (
+                    f"GET {base_url}/models -> {models.status_code}.",
+                    "Check the gateway logs and `/readyz`.",
+                )
+    except (OSError, OverflowError, ValueError, UnicodeError, httpx.HTTPError, httpx.InvalidURL):
+        return f"gateway is not reachable at {origin}.", down_hint
+    return None
+
+
+def _example_path() -> Path | None:
+    """Find ``examples/opencode.jsonc`` in the checkout or above the CWD."""
+    package = Path(__file__).resolve()
+    cwd = Path.cwd().resolve()
+    seen: set[Path] = set()
+    for start in (package, cwd):
+        for parent in start.parents:
+            if parent in seen:
+                continue
+            seen.add(parent)
+            candidate = parent / EXAMPLE_RELATIVE
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def _backup_path(target: Path) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    base = target.with_name(f"{target.name}.bak-{stamp}")
+    candidate = base
+    counter = 1
+    while candidate.exists():
+        candidate = base.with_name(f"{base.name}-{counter}")
+        counter += 1
+    return candidate
+
+
+def ensure_config(*, force: bool, cwd: Path | None = None) -> list[str]:
+    """Create the project config from the example; never overwrite silently."""
+    root = cwd if cwd is not None else Path.cwd()
+    target = root / CONFIG_NAME
+    if target.exists() and not force:
+        return []
+
+    example = _example_path()
+    if example is None:
+        raise OpenCodeError(
+            f"cannot find {EXAMPLE_RELATIVE.as_posix()} to create {CONFIG_NAME}.",
+            "Run the launcher from a FreeProxyAPI checkout, or create "
+            f"{CONFIG_NAME} manually (see docs/opencode.md).",
+        )
+
+    notes: list[str] = []
+    try:
+        if target.exists():
+            backup = _backup_path(target)
+            shutil.copy2(target, backup)
+            notes.append(f"Backed up {target} -> {backup}")
+        shutil.copy2(example, target)
+    except OSError as exc:
+        raise OpenCodeError(
+            f"cannot write {target} ({exc.strerror or type(exc).__name__}).",
+            "Check the directory permissions, or copy examples/opencode.jsonc manually.",
+        ) from None
+    notes.append(f"Copied {example} -> {target}")
+    return notes
+
+
+def build_command(
+    binary: str,
+    *,
+    model: str | None,
+    standalone: bool,
+    passthrough: Sequence[str] = (),
+) -> list[str]:
+    command = [binary]
+    if standalone:
+        command.append("--standalone")
+    if model:
+        command.extend(["--model", model])
+    command.extend(passthrough)
+    return command
+
+
+def _split_passthrough(argv: Sequence[str]) -> tuple[list[str], list[str]]:
+    args = list(argv)
+    if "--" in args:
+        index = args.index("--")
+        return args[:index], args[index + 1 :]
+    return args, []
+
+
+@dataclass(frozen=True)
+class LaunchPlan:
+    """Everything needed to start OpenCode without leaking the client key."""
+
+    command: list[str]
+    env: dict[str, str]
+    base_url: str
+    is_client_key: bool
+
+
+def prepare(
+    *,
+    base_url: str | None = None,
+    model: str | None = None,
+    standalone: bool = True,
+    passthrough: Sequence[str] = (),
+    force_config: bool = False,
+    cwd: Path | None = None,
+) -> tuple[LaunchPlan, list[str]]:
+    """Validate settings/gateway/binary and return a launch plan plus notes.
+
+    Raises :class:`OpenCodeError` for any user-facing problem. The plan keeps the
+    key inside its ``env`` mapping; callers must never print it.
+    """
+    settings = _load_settings()
+    resolved = base_url or normalise_base_url(_gateway_base(settings))
+    api_key, is_client_key = _client_key(settings)
+
+    problem = _gateway_problem(resolved, api_key)
+    if problem is not None:
+        raise OpenCodeError(*problem)
+
+    binary = shutil.which("opencode")
+    if binary is None:
+        raise OpenCodeError("the `opencode` binary was not found on PATH.", INSTALL_HINT)
+
+    notes = ensure_config(force=force_config, cwd=cwd)
+    command = build_command(binary, model=model, standalone=standalone, passthrough=passthrough)
+    env = os.environ.copy()
+    env[KEY_ENV_NAME] = api_key
+    return LaunchPlan(
+        command=command, env=env, base_url=resolved, is_client_key=is_client_key
+    ), notes
+
+
+def _print_error(error: OpenCodeError) -> None:
+    print(f"freeproxy-opencode: error: {error.message}", file=sys.stderr)
+    if error.hint:
+        print(f"  hint: {error.hint}", file=sys.stderr)
+
+
+def _render_dry_run(command: Sequence[str], base_url: str) -> str:
+    rendered = " ".join(shlex.quote(part) for part in command)
+    return (
+        "FreeProxyAPI OpenCode launcher (dry run)\n"
+        f"  base URL: {base_url}\n"
+        f"  env: {KEY_ENV_NAME}=<set>\n"
+        f"  command: {rendered}"
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    own_args, passthrough = _split_passthrough(args_list)
+
+    parser = argparse.ArgumentParser(
+        prog="freeproxy-opencode",
+        description="Launch OpenCode against a running FreeProxyAPI gateway.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the command and environment key name without starting OpenCode",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help=f"recopy {EXAMPLE_RELATIVE.as_posix()} and back up an existing {CONFIG_NAME}",
+    )
+    parser.add_argument(
+        "--base-url",
+        type=_base_url_argument,
+        help="gateway base URL (default: FP_HOST/FP_PORT from settings)",
+    )
+    parser.add_argument("--model", help="model to pass to OpenCode (--model VALUE)")
+    parser.add_argument(
+        "--no-standalone",
+        action="store_true",
+        help="do not pass --standalone to OpenCode",
+    )
+    args = parser.parse_args(own_args)
+
+    try:
+        plan, notes = prepare(
+            base_url=args.base_url,
+            model=args.model,
+            standalone=not args.no_standalone,
+            passthrough=passthrough,
+            force_config=args.force,
+        )
+        for note in notes:
+            print(note)
+
+        if args.dry_run:
+            print(_render_dry_run(plan.command, plan.base_url))
+            if not plan.is_client_key:
+                print("  note: anonymous mode, using a placeholder client key")
+            return 0
+
+        try:
+            os.execvpe(plan.command[0], plan.command, plan.env)
+        except OSError as exc:
+            raise OpenCodeError(
+                f"cannot start {plan.command[0]} ({exc.strerror or type(exc).__name__}).",
+                INSTALL_HINT,
+            ) from None
+    except OpenCodeError as error:
+        _print_error(error)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
