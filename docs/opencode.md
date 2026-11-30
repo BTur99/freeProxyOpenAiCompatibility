@@ -115,7 +115,8 @@ cp examples/opencode.jsonc ./opencode.jsonc
 ```
 
 Полный список моделей (`fast`, `reasoning`, `vision`, `glm-flash`, `glm`,
-`qwen-max`, `qwen-coder`, `deepseek-chat`, `deepseek-reasoner`) — в
+`qwen-max`, `qwen-coder`, `deepseek-chat`, `deepseek-reasoner`, `giga-ultra`,
+`giga-3-pro`, `giga-3-lightning`, `giga-2-max`, `giga-2-pro`, `giga-2`) — в
 [examples/opencode.jsonc](../examples/opencode.jsonc).
 
 Если OpenCode запускается не на той же машине, где шлюз, замените

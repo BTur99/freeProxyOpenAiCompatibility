@@ -394,3 +394,14 @@ def test_opencode_configs_keep_existing_models(config_name: str) -> None:
 
     prefixes = {entry["modelID"].split("/", 1)[0] for entry in models.values()}
     assert prefixes & {"glm", "qwen", "deepseek"}
+
+
+@pytest.mark.parametrize("config_name", ["opencode.jsonc", "examples/opencode.jsonc"])
+def test_opencode_configs_use_env_key_only(config_name: str) -> None:
+    path = REPO_ROOT / config_name
+    config = _load_jsonc(path)
+    provider = config["providers"]["freeproxy"]  # type: ignore[index]
+
+    assert "FREEPROXY_API_KEY" in provider["env"]
+    assert "secrets/opencode-key.txt" not in path.read_text(encoding="utf-8")
+    assert "apiKey" not in provider["settings"]

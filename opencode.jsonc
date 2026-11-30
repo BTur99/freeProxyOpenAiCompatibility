@@ -1,6 +1,6 @@
 {
   // FreeProxyAPI as an OpenAI-compatible provider for OpenCode V2.
-  // The API key is read from secrets/opencode-key.txt (gitignored).
+  // The API key is read from the FREEPROXY_API_KEY environment variable.
   "$schema": "https://opencode.ai/config.json",
   "model": "freeproxy/auto",
   "providers": {
@@ -10,7 +10,6 @@
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
         "baseURL": "http://127.0.0.1:8080/v1",
-        "apiKey": "{file:./secrets/opencode-key.txt}",
         "headerTimeout": 660000,
         "chunkTimeout": 660000
       },
