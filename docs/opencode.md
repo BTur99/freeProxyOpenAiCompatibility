@@ -196,6 +196,7 @@ opencode run --model freeproxy/coding "Напиши тест для rate limiter
 | Код, tool calling | `freeproxy/coding` | Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat |
 | Сложные рассуждения | `freeproxy/reasoning` | DeepSeek Reasoner → GLM 5.3 → Qwen Max |
 | Картинки | `freeproxy/vision` | Qwen 3.8 Max → GLM-5v |
+| GigaChat (Сбер) | `freeproxy/giga-ultra` | GigaChat 3 Ultra (есть также `giga-3-pro`, `giga-2`) |
 | Конкретный провайдер | `freeproxy/glm` и т.п. | без fallback |
 
 Для агентной работы (Build) начните с `coding`. Если Qwen 3.7 Plus перегружен,
