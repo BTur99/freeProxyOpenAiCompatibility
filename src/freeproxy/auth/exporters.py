@@ -10,7 +10,7 @@ from .store import TokenStore, secure_write
 
 
 def _export_dir(paths: AuthPaths, provider: str) -> Path:
-    return paths.export_dir / provider
+    return paths.export_dir_for(provider)
 
 
 def _repo_or_export(paths: AuthPaths, provider: str, repo: Path) -> Path:

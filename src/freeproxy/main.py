@@ -19,12 +19,13 @@ from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .api import admin, chat, health, models
-from .config import ProxyConfig, Settings, load_proxy_config
+from .config import ProviderConfig, ProxyConfig, Settings, load_proxy_config
 from .errors import ConfigurationError, ProxyError
 from .logging import configure_logging
 from .metrics import Metrics
 from .middleware import RequestContextMiddleware
 from .native.deepseek import create_deepseek_app
+from .native.giga import create_giga_app
 from .native.glm import create_glm_app
 from .native.qwen import create_qwen_app
 from .providers.base import ProviderRuntime
@@ -66,6 +67,25 @@ def _build_client(
     )
 
 
+def _giga_provider_config(provider: ProviderConfig, settings: Settings) -> ProviderConfig:
+    """Apply GIGA_MODEL to the native GigaChat provider's default model."""
+    if provider.native != "giga":
+        return provider
+    requested = settings.giga_model
+    if requested in provider.models:
+        if requested != provider.default_model:
+            return provider.model_copy(update={"default_model": requested})
+        return provider
+    logger.warning(
+        "GIGA_MODEL '%s' is not listed for provider '%s' (models: %s); keeping default_model '%s'",
+        requested,
+        provider.id,
+        ", ".join(provider.models) or "none",
+        provider.default_model,
+    )
+    return provider
+
+
 def create_app(
     settings: Settings | None = None,
     proxy_config: ProxyConfig | None = None,
@@ -93,6 +113,7 @@ def create_app(
         metrics = Metrics(started_at=time.time())
         runtimes: dict[str, ProviderRuntime] = {}
         for provider in proxy_config.providers:
+            provider_config = _giga_provider_config(provider, settings)
             provider_client = client
             if provider.native is not None:
                 if provider.native == "deepseek":
@@ -116,6 +137,20 @@ def create_app(
                         captcha_secret_key=(settings.aliyun_captcha_secret_key.get_secret_value()),
                         tokens_db=settings.glm_tokens_db,
                     )
+                elif provider.native == "giga":
+                    native_app = create_giga_app(
+                        auth_key=settings.giga_auth_key.get_secret_value(),
+                        client_id=settings.giga_client_id.get_secret_value(),
+                        client_secret=settings.giga_client_secret.get_secret_value(),
+                        scope=settings.giga_scope,
+                        token_url=settings.giga_token_url,
+                        base_url=settings.giga_base_url,
+                        ca_bundle=settings.giga_ca_bundle,
+                        verify_ssl=settings.giga_verify_ssl,
+                        timeout_seconds=settings.giga_timeout_seconds,
+                        model=provider_config.default_model,
+                        transport=(native_http_transports or {}).get("giga"),
+                    )
                 else:
                     raise ConfigurationError(
                         f"Native provider '{provider.native}' is not implemented"
@@ -129,9 +164,9 @@ def create_app(
                 closer = getattr(native_app.state, "close", None)
                 if closer is not None:
                     native_closers.append(closer)
-            http = ProviderHTTP(provider_client, provider)
+            http = ProviderHTTP(provider_client, provider_config)
             runtimes[provider.id] = ProviderRuntime(
-                provider,
+                provider_config,
                 http,
                 metrics,
                 health_timeout_seconds=settings.model_discovery_timeout_seconds,
@@ -197,8 +232,8 @@ def create_app(
         title=settings.app_name,
         version=settings.version,
         description=(
-            "Unified OpenAI-compatible gateway for the GLM, Qwen and DeepSeek "
-            "web-chat proxies. Client keys, model routing, aliases and "
+            "Unified OpenAI-compatible gateway for the GLM, Qwen, DeepSeek and "
+            "GigaChat providers. Client keys, model routing, aliases and "
             "rate limits are enforced here."
         ),
         lifespan=lifespan,

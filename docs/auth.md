@@ -139,7 +139,51 @@ Auth store: secrets/tokens.json
    и указать `FP_GLM_TOKENS_DB` (в `.env` или окружении; значение применяется к
    работающему gateway и имеет приоритет над путями по умолчанию).
 
-## 7. Безопасность
+## 7. Отзыв доступа и очистка
+
+`freeproxy-auth clear` явно удаляет сохранённые креденшелы. Без `--yes` команда
+печатает план и ждёт подтверждения: `yes` для одного провайдера и `clear all`
+для `--provider all`. Ввод `EOF` или любого другого текста отменяет операцию
+без изменений.
+
+| Команда | Что удаляет |
+|---|---|
+| `freeproxy-auth clear --provider glm` | запись `glm` в token store, `secrets/browser/glm`, `secrets/exports/glm`, `secrets/upstream.env` |
+| `freeproxy-auth clear --provider qwen` | запись `qwen`, браузерный профиль и экспорты Qwen |
+| `freeproxy-auth clear --provider deepseek` | запись `deepseek`, браузерный профиль и экспорты DeepSeek |
+| `freeproxy-auth clear --provider giga` | `GIGA_AUTH_KEY`, `GIGA_CLIENT_ID`, `GIGA_CLIENT_SECRET`, `GIGA_CA_BUNDLE` из `.env` (или `--env-file`) |
+| `freeproxy-auth clear --provider giga --include-ca` | дополнительно файл, на который указывает `GIGA_CA_BUNDLE` |
+| `freeproxy-auth clear --provider all` | всё для `glm`/`qwen`/`deepseek` плюс `GIGA_*` из `.env`; GigaChat в token store не хранится |
+| `freeproxy-auth clear ... --dry-run` | ничего; только показывает, что было бы удалено |
+| `freeproxy-auth clear ... --yes` | без интерактивного подтверждения |
+
+Команда работает только с `secrets/` и `.env`. Файлы, которые
+`freeproxy-auth export` успел записать в checkout'ы `../FreeDeepseekAPI`,
+`../FreeQwenApi` или `../GLM-Free-API`, она не трогает — удалите их вручную,
+если они больше не нужны.
+
+Правила безопасности:
+
+- token store (`secrets/tokens.json`) и `.env` перезаписываются атомарно;
+  перед записью рядом создаётся копия `.bak-YYYYmmdd-HHMMSS` с правами `0600`;
+- в stdout попадают только пути, имена провайдеров и ключей, никогда — значения
+  токенов или ключей;
+- отсутствующие файлы и каталоги отмечаются как `not found`, команда
+  завершается с кодом `0`;
+- занятый браузерный профиль (OSError/EBUSY) пропускается с предупреждением;
+  команда не завершает браузер, шлюз и не удаляет чужие файлы;
+- CA bundle удаляется только с `--include-ca` и только сам файл: общие
+  root/sub-сертификаты и каталог остаются;
+- удаление файлов — best-effort: `rmtree`/`unlink` освобождают имена, но
+  журналируемые ФС, снапшоты и SSD могут сохранять старые блоки. Для
+  гарантированного уничтожения используйте шифрование диска или
+  `shred`/secure erase вне репозитория;
+- `FP_GLM_TOKENS_DB` — отдельный harvested-пул, команда его не удаляет;
+  удалите вручную, если он больше не нужен;
+- коды выхода: `0` — успех/`--dry-run`/отмена, `1` — ошибка записи, `2` —
+  ошибка аргументов.
+
+## 8. Безопасность
 
 - `secrets/` — секретный каталог; он в `.gitignore`.
 - `secrets/tokens.json`, `deepseek-auth.json`, `session/`, browser-профили и

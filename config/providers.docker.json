@@ -93,6 +93,38 @@
       "supports_tools": true,
       "inject_max_tokens": true,
       "extra_headers": {}
+    },
+    {
+      "id": "giga",
+      "name": "GigaChat native (in-process)",
+      "base_url": "http://giga.native",
+      "api_key": "",
+      "auth_mode": "none",
+      "auth_required": false,
+      "native": "giga",
+      "prefix": "giga",
+      "enabled": true,
+      "models": [
+        "GigaChat-3-Ultra",
+        "GigaChat-3-Pro",
+        "GigaChat-3-Lightning",
+        "GigaChat-2-Max",
+        "GigaChat-2-Pro",
+        "GigaChat-2"
+      ],
+      "default_model": "GigaChat-3-Ultra",
+      "models_path": "/v1/models",
+      "chat_path": "/v1/chat/completions",
+      "max_rpm": 30,
+      "max_requests_per_day": 400,
+      "max_concurrency": 1,
+      "queue_timeout_seconds": 120,
+      "timeout_seconds": 180,
+      "max_retries": 0,
+      "session_header": false,
+      "supports_tools": true,
+      "inject_max_tokens": true,
+      "extra_headers": {}
     }
   ],
   "aliases": {

@@ -73,6 +73,11 @@ class AuthPaths:
             raise ValueError(f"unknown provider: {provider}")
         return self.browser_dir / provider
 
+    def export_dir_for(self, provider: str) -> Path:
+        if provider not in _PROVIDERS:
+            raise ValueError(f"unknown provider: {provider}")
+        return self.export_dir / provider
+
     def repo_for(self, provider: str) -> Path:
         return {
             "deepseek": self.deepseek_repo,

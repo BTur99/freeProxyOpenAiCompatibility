@@ -71,6 +71,10 @@ uv run freeproxy-auth status
 потому что нативные провайдеры читают store при каждом запросе. Полная
 инструкция — [auth.md](auth.md).
 
+GigaChat не использует token store и браузерный вход: задайте `GIGA_AUTH_KEY`
+или пару `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET` в окружении и перезапустите
+шлюз. Пошаговая настройка — [gigachat.md](gigachat.md).
+
 ## 401 / 403
 
 ### `401 invalid_api_key`
@@ -179,6 +183,61 @@ Upstream вернул `200`, но не JSON (или сломанный JSON). С
   Провайдер различает истечение сессии (`unauthorized` / `Token has expired`)
   и отдаёт `401 upstream_auth_error` с подсказкой про повторный вход; для
   клиента шлюза это по-прежнему `503`.
+
+## GigaChat
+
+Полная инструкция по доступу, CA, `.env` и проверке: [gigachat.md](gigachat.md).
+
+### Ошибка проверки сертификата
+
+`unable to get local issuer certificate` или `self-signed certificate in
+certificate chain` — в системе нет российского доверенного корневого УЦ.
+Скачайте Russian Trusted Root CA и Sub CA, объедините их в один PEM (root
+первым) и укажите путь:
+
+```dotenv
+GIGA_CA_BUNDLE=/path/to/russian-trusted-ca-bundle.pem
+```
+
+Перезапустите шлюз. `GIGA_VERIFY_SSL=false` убирает ошибку, но отключает
+проверку TLS — не используйте это вне локальной отладки.
+
+### `GIGA_CA_BUNDLE` не найден
+
+Если путь в `GIGA_CA_BUNDLE` отсутствует или файл не читается, шлюз не падает
+и не отключает TLS молча. GigaChat-провайдер остаётся unhealthy:
+
+- `/health` native-приложения (и строка `native giga` в
+  `uv run python scripts/check_upstreams.py`) → `FAIL`/`503` с detail про
+  `GIGA_CA_BUNDLE`;
+- chat → `503 provider_not_configured`, OAuth-запрос не отправляется.
+
+Исправьте путь и перезапустите шлюз либо соберите PEM из Russian Trusted Root
+CA и Sub CA. Если нужен явный opt-out (только локально), задайте
+`GIGA_VERIFY_SSL=false` — адаптер предупредит в логе, что проверка TLS
+отключена; CA bundle в этом режиме игнорируется.
+
+### `401` после обновления токена
+
+Адаптер уже обновил OAuth-токен, значит отклонены сами креденшелы или scope.
+Проверьте `GIGA_AUTH_KEY` (или пару `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`) и
+`GIGA_SCOPE` (`GIGACHAT_API_PERS`, `GIGACHAT_API_B2B`, `GIGACHAT_API_CORP`).
+При необходимости перевыпустите authorization key в консоли GigaChat и
+перезапустите шлюз. Подробнее: [gigachat.md](gigachat.md#3-env).
+
+### `429` от GigaChat
+
+Это квота аккаунта, а не клиентский лимит шлюза. Смотрите `Retry-After` в
+ответе (шлюз пробрасывает его) и уменьшите `max_rpm`/параллелизм в
+`config/providers.json`; для клиента ошибка приходит как `429
+upstream_rate_limited`. Физлицам доступен один поток —
+[gigachat.md](gigachat.md#6-потоки-и-лимиты).
+
+### `provider_not_configured`
+
+Не задан ни `GIGA_AUTH_KEY`, ни пара `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`.
+Chat отвечает `503`, health — `503`. `uv run python scripts/check_upstreams.py`
+показывает строку `native giga` с detail об отсутствующих креденшелах.
 
 ## OpenCode
 

@@ -1,7 +1,7 @@
 # FreeProxyAPI
 
-Единый OpenAI-совместимый прокси к веб-чатам GLM, Qwen и DeepSeek. Все три
-провайдера работают **внутри одного Python-процесса**:
+Единый OpenAI-совместимый прокси к веб-чатам GLM, Qwen и DeepSeek и к
+GigaChat. Все провайдеры работают **внутри одного Python-процесса**:
 
 - **DeepSeek Web** — PoW через `wasmtime`, сессии и SSE; порт
   [FreeDeepseekAPI](https://github.com/ForgetMeAI/FreeDeepseekAPI);
@@ -9,7 +9,11 @@
   порт [GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API);
 - **Qwen Chat** — встроенный Playwright-сеанс, который выполняет запросы из
   реальной страницы (Qwen WAF не пропускает обычный HTTP); порт
-  [FreeQwenApi](https://github.com/y13sint/FreeQwenApi).
+  [FreeQwenApi](https://github.com/y13sint/FreeQwenApi);
+- **GigaChat (Sber)** — официальный OpenAI-совместимый API с OAuth-токеном и
+  российским CA bundle; `tools` транслируются в legacy `functions`, поэтому
+  tool calling работает через адаптер. Креденшелы задаются в окружении.
+  Гайд: [docs/gigachat.md](docs/gigachat.md).
 
 Прокси написан на **Python 3.12 / FastAPI / httpx** и управляется через **uv**.
 Он даёт один адрес `http://127.0.0.1:8080/v1`, один клиентский ключ, общий
@@ -28,7 +32,7 @@
   Vision-части пока не загружаются нативными провайдерами и заменяются на
   `[image]` (см. `docs/native-port.md`).
 - Единый `GET /v1/models` с пространствами имён `glm/...`, `qwen/...`,
-  `deepseek/...`.
+  `deepseek/...`, `giga/...`.
 - Alias'ы `auto`, `fast`, `coding`, `reasoning`, `vision` с fallback между
   провайдерами до первого байта ответа.
 - Аутентификация клиентов по API-ключу (`Bearer` или `X-API-Key`).
@@ -57,6 +61,7 @@ OpenCode / OpenAI SDK / curl
   ├─ native/glm.py       → chat.z.ai  (+ Aliyun captcha)
   ├─ native/qwen.py      → chat.qwen.ai (Playwright page context)
   ├─ native/deepseek.py  → chat.deepseek.com (PoW + SSE)
+  ├─ native/giga.py      → api.giga.chat (OAuth + tools→functions shim)
   └─ SSE / JSON passthrough
 ```
 
@@ -97,6 +102,10 @@ Verification вручную, отправьте тестовое сообщен�
 ```bash
 uv run freeproxy-auth status
 ```
+
+Удалить сохранённые креденшелы можно командой
+`uv run freeproxy-auth clear --provider <glm|qwen|deepseek|giga|all>` (см.
+[docs/auth.md](docs/auth.md#7-отзыв-доступа-и-очистка)).
 
 ### 4. Настройте и запустите прокси
 
@@ -186,6 +195,7 @@ opencode
 | `glm/glm-5.3-flash`, `glm/glm-4.7`, ... | GLM |
 | `qwen/qwen3.8-max`, `qwen/qwen3.7-plus`, ... | Qwen |
 | `deepseek/deepseek-chat`, `deepseek/deepseek-reasoner`, ... | DeepSeek |
+| `giga/GigaChat-3-Ultra`, `giga/GigaChat-3-Pro`, ... | GigaChat |
 
 Alias'ы из `config/providers.json`:
 
@@ -321,7 +331,7 @@ print(response.choices[0].message.content)
 
 ### Переменные окружения
 
-Все настройки шлюза имеют префикс `FP_` и читаются из `.env`:
+Все настройки шлюза имеют префикс `FP_`, кроме `GIGA_*`, и читаются из `.env`:
 
 | Переменная | По умолчанию | Описание |
 |---|---|---|
@@ -354,6 +364,16 @@ print(response.choices[0].message.content)
 | `FP_GLM_TOKENS_DB` | пусто | путь к `tokens.sqlite`; значение из `.env` применяется к gateway и важнее путей по умолчанию (`../GLM-Free-API/tokens.sqlite`, `secrets/glm-tokens.sqlite`) |
 | `FP_ALIYUN_CAPTCHA_ACCESS_KEY` | пусто | Aliyun AccessKey ID для встроенного GLM captcha |
 | `FP_ALIYUN_CAPTCHA_SECRET_KEY` | пусто | Aliyun AccessKey Secret для встроенного GLM captcha |
+| `GIGA_AUTH_KEY` | пусто | authorization key GigaChat; **без** префикса `FP_` |
+| `GIGA_CLIENT_ID` | пусто | client id для Basic-авторизации (альтернатива ключу) |
+| `GIGA_CLIENT_SECRET` | пусто | client secret (пара к `GIGA_CLIENT_ID`) |
+| `GIGA_SCOPE` | `GIGACHAT_API_PERS` | OAuth scope (`..._PERS`, `..._B2B`, `..._CORP`) |
+| `GIGA_MODEL` | `GigaChat-3-Ultra` | модель по умолчанию (применяется, только если есть в `models` провайдера) |
+| `GIGA_BASE_URL` | `https://api.giga.chat/v1` | OpenAI-compatible base URL |
+| `GIGA_TOKEN_URL` | `https://ngw.devices.sberbank.ru:9443/api/v2/oauth` | OAuth endpoint |
+| `GIGA_CA_BUNDLE` | пусто | объединённый PEM с российскими Root+Sub CA |
+| `GIGA_VERIFY_SSL` | `true` | `false` отключает проверку TLS (небезопасно) |
+| `GIGA_TIMEOUT_SECONDS` | `120` | таймаут HTTP-клиента GigaChat |
 | `FP_DEEPSEEK_REPO` | `../FreeDeepseekAPI` | только для `freeproxy-auth export` |
 | `FP_QWEN_REPO` | `../FreeQwenApi` | только для `freeproxy-auth export` |
 | `FP_GLM_REPO` | `../GLM-Free-API` | только для `freeproxy-auth export` |
@@ -361,7 +381,12 @@ print(response.choices[0].message.content)
 | `FP_LOG_FORMAT` | `json` | `json` или `text` |
 | `FP_CORS_ORIGINS` | пусто | origins через запятую |
 
-Внешних upstream-ключей больше нет: все провайдеры работают в процессе.
+Пошаговое подключение GigaChat (Sber ID, scope, CA Минцифры, `.env`, проверка):
+[docs/gigachat.md](docs/gigachat.md).
+
+Веб-провайдеры (GLM, Qwen, DeepSeek) работают в процессе и не требуют внешних
+upstream-ключей. GigaChat — официальный API, поэтому ему нужны креденшелы
+`GIGA_*` из окружения (см. выше).
 
 ### `config/providers.json`
 
@@ -390,10 +415,10 @@ print(response.choices[0].message.content)
 `auth_mode`: `bearer`, `x-api-key` или `none`. `auth_required` (по умолчанию
 `true`) не даёт запуститься с пустым ключом; для нативных провайдеров
 используется `false` и `auth_mode: none`. Поле `"native": "glm" | "qwen" |
-"deepseek"` включает встроенный провайдер; его `base_url` — только
+"deepseek" | "giga"` включает встроенный провайдер; его `base_url` — только
 синтетический хост для внутреннего ASGI-клиента. `health_url` для нативных
-провайдеров не нужен: health проверяет token store. Алиасы находятся в конце
-файла в `aliases`.
+провайдеров не нужен: health проверяет token store (для `giga` — наличие
+`GIGA_*` креденшелов). Алиасы находятся в конце файла в `aliases`.
 
 Ключи в JSON можно не хранить: используйте `${ENV_VAR}` или
 `${ENV_VAR:-default}`. При отсутствии переменной без default старт завершится
@@ -409,10 +434,11 @@ docker compose up --build -d
 docker compose logs -f gateway
 ```
 
-Compose монтирует `./secrets` в контейнер: все провайдеры читают токены оттуда,
-а GLM удаляет израсходованные device-токены из `tokens.sqlite`. Образ
-собирается с Chromium для нативного Qwen. Если используете внешний
-`tokens.sqlite` для GLM, положите его в `secrets/` и задайте
+Compose монтирует `./secrets` в контейнер: веб-провайдеры читают токены оттуда,
+а GLM удаляет израсходованные device-токены из `tokens.sqlite`. GigaChat
+работает без `secrets/`: его `GIGA_*` креденшелы и CA bundle передаются через
+окружение/volume. Образ собирается с Chromium для нативного Qwen. Если
+используете внешний `tokens.sqlite` для GLM, положите его в `secrets/` и задайте
 `FP_GLM_TOKENS_DB`. Прокси слушает только `127.0.0.1:8080`; не меняйте это без
 reverse proxy и TLS/аутентификации.
 
@@ -436,7 +462,7 @@ src/freeproxy/
 ├── middleware.py        # request id, security headers, access log
 ├── metrics.py
 ├── providers/           # HTTP-адаптер и runtime провайдера
-├── native/              # GLM/Qwen/DeepSeek in-process providers
+├── native/              # GLM/Qwen/DeepSeek/GigaChat in-process providers
 ├── services/            # routing + proxy/streaming
 ├── auth/                # Playwright capture, token store, native export
 └── api/                 # chat, models, health, admin
@@ -524,8 +550,11 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
   локальных экспериментов, а не для production.
 - Upstream'ы должны быть авторизованы вручную; шлюз не открывает браузер и не
   обходит captcha.
-- GLM, Qwen и DeepSeek могут менять внутренние API, лимиты и названия моделей.
-  При поломке сначала проверяйте upstream, затем `scripts/check_upstreams.py`.
+- GLM, Qwen, DeepSeek и GigaChat могут менять внутренние API, лимиты и названия
+  моделей. При поломке сначала проверяйте upstream, затем
+  `scripts/check_upstreams.py`.
+- GigaChat — официальный платный API: нужны `GIGA_*` креденшелы и российский
+  CA bundle; квоты и биллинг определяет аккаунт GigaChat.
 - Не публикуйте upstream-порты в интернет. Держите их на loopback.
 - Всегда задавайте `FP_API_KEYS`, если шлюз доступен не только с localhost.
   `FP_ALLOW_ANONYMOUS` действует только при пустом списке ключей.
@@ -546,7 +575,8 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
 - [docs/auth.md](docs/auth.md) — вход в браузере, захват трёх токенов и экспорт.
 - [docs/opencode.md](docs/opencode.md) — подключение к OpenCode V2.
 - [docs/agents.md](docs/agents.md) — `freeproxy-setup` для Codex, Continue и других агентов.
-- [docs/providers.md](docs/providers.md) — запуск и настройка трёх upstream'ов.
+- [docs/providers.md](docs/providers.md) — запуск и настройка четырёх upstream'ов.
+- [docs/gigachat.md](docs/gigachat.md) — подключение GigaChat: доступ, CA, `.env`, проверка.
 - [docs/rate-limiting.md](docs/rate-limiting.md) — лимиты, заголовки, тюнинг.
 - [docs/api.md](docs/api.md) — endpoints, ошибки, примеры.
 - [docs/architecture.md](docs/architecture.md) — устройство и поток запроса.
