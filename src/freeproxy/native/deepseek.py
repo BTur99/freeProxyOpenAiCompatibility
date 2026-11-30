@@ -619,6 +619,7 @@ class DeepSeekService:
         client = httpx.AsyncClient(
             transport=self.transport,
             timeout=httpx.Timeout(600.0, connect=30.0),
+            trust_env=False,
         )
         try:
             session_id = await self._create_session(client, headers)

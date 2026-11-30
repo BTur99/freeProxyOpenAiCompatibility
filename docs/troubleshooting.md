@@ -26,6 +26,13 @@ credentials и пути.
 его PID и лог лежат в `~/.local/state/freeproxy`; `uv run freeproxy-logs`
 показывает хвост, `uv run freeproxy-down` останавливает процесс.
 
+## Прокси из окружения игнорируется
+
+Внутренние HTTP-клиенты провайдеров, auth/captcha и браузеры запускаются с
+`trust_env=False` / `--no-proxy-server` и **намеренно не используют**
+`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` из окружения. Так токены и cookies не
+уходят в чужой прокси. Явный egress-прокси — отдельная задача (issue #11).
+
 ## Дальше три проверки
 
 ```bash
