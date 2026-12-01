@@ -549,7 +549,7 @@ print(response.choices[0].message.content)
 | `FP_PORT` | `8080` | порт |
 | `FP_SERVER_LIMIT_CONCURRENCY` | `128` | лимит соединений uvicorn |
 | `FP_API_KEYS` | пусто | клиентские ключи через запятую, минимум 16 символов |
-| `FP_ALLOW_ANONYMOUS` | `false` | разрешить без ключа, только если `FP_API_KEYS` пуст |
+| `FP_ALLOW_ANONYMOUS` | `false` | разрешить без ключа при пустом `FP_API_KEYS`; только для loopback-хоста |
 | `FP_ADMIN_API_KEY` | пусто | ключ для `/admin/*`; без него админка только с loopback |
 | `FP_CLIENT_RPM` | `30` | запросов/мин на клиента |
 | `FP_CLIENT_MAX_CONCURRENCY` | `2` | одновременных запросов на клиента |
