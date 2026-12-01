@@ -47,6 +47,7 @@ GigaChat. Все провайдеры работают **внутри одног
 - JSON-логи с `X-Request-ID`, без логирования промптов и секретов.
 - Docker/Compose, smoke-скрипты, pytest-тесты, ruff.
 - Готовый конфиг OpenCode V2 в `examples/opencode.jsonc`.
+- Пример мульти-агентной схемы OpenCode V2 в `examples/opencode-multi-agent.jsonc`.
 
 ## Архитектура
 
@@ -195,6 +196,11 @@ opencode
 
 Затем `/models` → `FreeProxyAPI` → `auto` или `coding`. Подробная инструкция:
 [docs/opencode.md](docs/opencode.md).
+
+Для распределения нагрузки между провайдерами есть готовый пример
+`examples/opencode-multi-agent.jsonc`: primary работает на `auto`, а субагенты
+`explore`, `review` и `docs` — на `fast`, `reasoning` и `glm-flash`. Как это
+сочетается с fallback и лимитами: [docs/agents/opencode.md](docs/agents/opencode.md).
 
 Другие агенты (Codex, Continue, Cline, Roo, Cursor) настраиваются командой
 `uv run freeproxy-setup --agent <name>`; матрица поддержки и ограничения —
@@ -674,6 +680,7 @@ tests/                   # pytest + mock upstream transport
 scripts/                 # smoke, check_upstreams, run_upstreams
 config/                  # реестр провайдеров
 examples/opencode.jsonc  # готовый provider для OpenCode V2
+examples/opencode-multi-agent.jsonc  # primary + субагенты на разных моделях
 ```
 
 ## Участие в разработке
