@@ -21,7 +21,8 @@
       "model": "freeproxy/reasoning",
       "permissions": [
         { "action": "edit", "resource": "*", "effect": "deny" },
-        { "action": "shell", "resource": "*", "effect": "deny" }
+        { "action": "shell", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "*", "effect": "deny" }
       ]
     },
     "docs": {
@@ -30,7 +31,9 @@
       "model": "freeproxy/glm-flash",
       "permissions": [
         { "action": "edit", "resource": "*", "effect": "deny" },
-        { "action": "edit", "resource": "docs/**", "effect": "allow" }
+        { "action": "edit", "resource": "docs/**", "effect": "allow" },
+        { "action": "shell", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "*", "effect": "deny" }
       ]
     }
   },

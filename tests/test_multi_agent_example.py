@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
@@ -91,9 +92,12 @@ def test_subagents_use_three_distinct_models(config: dict[str, Any]) -> None:
     assert config["model"] not in models
 
 
-def test_provider_block_matches_canonical_example(config: dict[str, Any]) -> None:
-    """Guard the OpenAI-compat settings from drifting away from examples/opencode.jsonc."""
-    assert config["providers"] == _load_jsonc(BASE_EXAMPLE)["providers"]
+def test_provider_settings_match_canonical_example(config: dict[str, Any]) -> None:
+    """Guard connection settings, not the model catalogue (PR #24 adds giga models)."""
+    keys = ("package", "env", "settings", "compatibility")
+    current = config["providers"]["freeproxy"]
+    canonical = _load_jsonc(BASE_EXAMPLE)["providers"]["freeproxy"]
+    assert {key: current[key] for key in keys} == {key: canonical[key] for key in keys}
 
 
 def test_agent_models_resolve_in_provider_registry(config: dict[str, Any]) -> None:
@@ -125,14 +129,37 @@ def test_example_contains_no_secrets() -> None:
         assert forbidden not in raw
 
 
-@pytest.mark.parametrize("name", ["explore", "review", "docs"])
-def test_subagents_are_least_privilege(config: dict[str, Any], name: str) -> None:
+def _effective_permission(rules: list[dict[str, Any]], action: str, resource: str) -> str:
+    """Resolve the effective right: last matching rule wins, default is ``allow``."""
+    effect = "allow"
+    for rule in rules:
+        action_matches = rule["action"] in ("*", action)
+        resource_matches = rule["resource"] == "*" or fnmatchcase(resource, rule["resource"])
+        if action_matches and resource_matches:
+            effect = rule["effect"]
+    return effect
+
+
+@pytest.mark.parametrize(
+    ("name", "action", "resource", "expected"),
+    [
+        ("explore", "edit", "src/main.py", "deny"),
+        ("explore", "shell", "git status", "deny"),
+        ("review", "edit", "src/main.py", "deny"),
+        ("review", "shell", "git status", "deny"),
+        ("review", "subagent", "general", "deny"),
+        ("docs", "edit", "src/main.py", "deny"),
+        ("docs", "edit", "docs/agents/opencode.md", "allow"),
+        ("docs", "shell", "git status", "deny"),
+        ("docs", "subagent", "general", "deny"),
+    ],
+)
+def test_effective_permissions(
+    config: dict[str, Any], name: str, action: str, resource: str, expected: str
+) -> None:
+    # `explore` inherits its built-in subagent ban; only our explicit rules are checked.
     rules = config["agents"][name]["permissions"]
-    assert rules[0] == {"action": "edit", "resource": "*", "effect": "deny"}
-    assert not any(
-        rule["action"] == "edit" and rule["resource"] == "*" and rule["effect"] == "allow"
-        for rule in rules
-    )
+    assert _effective_permission(rules, action, resource) == expected
 
 
 @pytest.mark.parametrize("path", [OPENCODE_GUIDE, AGENTS_GUIDE, README])
