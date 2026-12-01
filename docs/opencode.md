@@ -115,7 +115,8 @@ cp examples/opencode.jsonc ./opencode.jsonc
 ```
 
 Полный список моделей (`fast`, `reasoning`, `vision`, `glm-flash`, `glm`,
-`qwen-max`, `qwen-coder`, `deepseek-chat`, `deepseek-reasoner`) — в
+`qwen-max`, `qwen-coder`, `deepseek-chat`, `deepseek-reasoner`, `giga-ultra`,
+`giga-3-pro`, `giga-3-lightning`, `giga-2-max`, `giga-2-pro`, `giga-2`) — в
 [examples/opencode.jsonc](../examples/opencode.jsonc).
 
 Если OpenCode запускается не на той же машине, где шлюз, замените
@@ -196,6 +197,7 @@ opencode run --model freeproxy/coding "Напиши тест для rate limiter
 | Код, tool calling | `freeproxy/coding` | Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat |
 | Сложные рассуждения | `freeproxy/reasoning` | DeepSeek Reasoner → GLM 5.3 → Qwen Max |
 | Картинки | `freeproxy/vision` | Qwen 3.8 Max → GLM-5v |
+| GigaChat (Сбер) | `freeproxy/giga-ultra` | GigaChat 3 Ultra (есть также `giga-3-pro`, `giga-2`) |
 | Конкретный провайдер | `freeproxy/glm` и т.п. | без fallback |
 
 Для агентной работы (Build) начните с `coding`. Если Qwen 3.7 Plus перегружен,
