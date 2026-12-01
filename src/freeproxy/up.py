@@ -10,9 +10,10 @@ idempotent and safe to re-run:
    terminal is non-interactive);
 4. reuse a healthy gateway or start one in the background with a log and PID
    file, then verify ``/v1/models`` with the first client key;
-5. launch OpenCode through :mod:`freeproxy.opencode` when both stdin and
-   stdout are terminals (otherwise print the summary and skip); ``--no-opencode``
-   forces the skip.
+5. with ``--opencode``, launch OpenCode through :mod:`freeproxy.opencode` when
+   both stdin and stdout are terminals (otherwise print the summary and skip);
+   OpenCode is not launched by default, and ``--no-opencode`` is kept as an
+   explicit compatibility alias for the skip.
 
 The command never prints key values. Keys live only in ``.env`` (mode 0600)
 and the child environment. ``--dry-run`` changes nothing: no file writes, no
@@ -755,6 +756,8 @@ def _render_plan(
         )
     if args.no_opencode:
         lines.append("  opencode     skipped (--no-opencode)")
+    elif not args.opencode:
+        lines.append("  opencode     skipped (default; use --opencode)")
     elif not _can_launch_opencode():
         lines.append("  opencode     skipped (non-interactive terminal)")
     else:
@@ -896,6 +899,9 @@ def _run(args: argparse.Namespace) -> UpResult:
     if args.no_opencode:
         opencode_state = "skipped"
         print("OpenCode: skipped (--no-opencode).")
+    elif not args.opencode:
+        opencode_state = "skipped"
+        print("OpenCode: skipped (default; use --opencode to launch).")
     elif not _can_launch_opencode():
         opencode_state = "skipped"
         print("OpenCode: skipped (non-interactive terminal); run `opencode` manually.")
@@ -930,7 +936,9 @@ def _run(args: argparse.Namespace) -> UpResult:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="freeproxy-up",
-        description="Prepare .env, diagnose, start the gateway and launch OpenCode.",
+        description=(
+            "Prepare .env, diagnose and start the gateway; add --opencode to launch OpenCode."
+        ),
     )
     parser.add_argument(
         "--dry-run",
@@ -952,10 +960,16 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="back up and regenerate an existing .env (new keys)",
     )
-    parser.add_argument(
+    opencode_group = parser.add_mutually_exclusive_group()
+    opencode_group.add_argument(
+        "--opencode",
+        action="store_true",
+        help="launch OpenCode after the gateway is ready (needs a terminal)",
+    )
+    opencode_group.add_argument(
         "--no-opencode",
         action="store_true",
-        help="start the gateway only; do not launch OpenCode",
+        help="start the gateway only; kept for compatibility (OpenCode is not launched by default)",
     )
     parser.add_argument(
         "--no-start",
