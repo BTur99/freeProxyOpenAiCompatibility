@@ -270,6 +270,29 @@ query и fragment в нём отклоняются. Ошибки чтения `.
 `config/providers.json` (права доступа, не-UTF-8) выводятся как ERROR-секции
 `settings` / `config` и не прерывают остальные проверки.
 
+### Сквозная проверка: `freeproxy-check`
+
+`freeproxy-status` показывает состояние, но не отправляет запрос. `freeproxy-check`
+проходит весь путь клиента: `/health` → `/readyz` → `/v1/models` → реальный
+`POST /v1/chat/completions` (по умолчанию через alias `auto`). Каждая строка
+`OK`/`FAIL`/`SKIP` сопровождается подсказкой с конкретной командой исправления.
+
+```bash
+uv run freeproxy-check              # health, readyz, models + короткий чат
+uv run freeproxy-check --no-chat    # без обращения к провайдеру
+uv run freeproxy-check --json       # машиночитаемый вывод
+uv run freeproxy-check --model auto --timeout 10
+```
+
+Ключ берётся из `FP_API_KEYS` в `.env`; его можно передать через `--api-key`
+или через переменную, заданную в `--api-key-env` (по умолчанию
+`FREEPROXY_API_KEY`). Адрес берётся из `FP_HOST`/`FP_PORT` или `--base-url`.
+Секреты не печатаются: только наличие ключа и HTTP-статусы. Exit code `0` —
+все проверки прошли, `1` — есть `FAIL`. Если провайдеры ещё не авторизованы,
+`/readyz` вернёт `503`, и команда подскажет `freeproxy-auth login ...`. Когда
+гейтвей ответил ошибкой, в отчёт попадают его собственные `message` и `hint`
+(например, `glm=503, qwen=401`), поэтому не нужно отдельно читать лог.
+
 ### CA bundle для GigaChat
 
 GigaChat отдаёт TLS с цепочкой Russian Trusted Root/Sub CA, которой нет в
