@@ -10,7 +10,9 @@ idempotent and safe to re-run:
    terminal is non-interactive);
 4. reuse a healthy gateway or start one in the background with a log and PID
    file, then verify ``/v1/models`` with the first client key;
-5. launch OpenCode through :mod:`freeproxy.opencode` unless told otherwise.
+5. launch OpenCode through :mod:`freeproxy.opencode` when both stdin and
+   stdout are terminals (otherwise print the summary and skip); ``--no-opencode``
+   forces the skip.
 
 The command never prints key values. Keys live only in ``.env`` (mode 0600)
 and the child environment. ``--dry-run`` changes nothing: no file writes, no
@@ -685,6 +687,18 @@ def _opencode_command() -> str:
     return "opencode --standalone"
 
 
+def _can_launch_opencode() -> bool:
+    """True only when both stdin and stdout are real terminals.
+
+    Spawning the OpenCode TUI without a TTY floods captured output with ANSI
+    and Unicode redraw spam, so fall back to a manual launch instead.
+    """
+    return bool(
+        getattr(sys.stdin, "isatty", lambda: False)()
+        and getattr(sys.stdout, "isatty", lambda: False)()
+    )
+
+
 # ---------------------------------------------------------------------------
 # Plan / run
 
@@ -741,6 +755,8 @@ def _render_plan(
         )
     if args.no_opencode:
         lines.append("  opencode     skipped (--no-opencode)")
+    elif not _can_launch_opencode():
+        lines.append("  opencode     skipped (non-interactive terminal)")
     else:
         lines.append(f"  opencode     would launch `{_opencode_command()}`")
     lines.append("No changes were made.")
@@ -875,17 +891,18 @@ def _run(args: argparse.Namespace) -> UpResult:
 
     provider_count = _provider_count(cwd, merged_env(cwd))
 
-    # 5. OpenCode -----------------------------------------------------------
+    # 5. OpenCode decision --------------------------------------------------
     print()
     if args.no_opencode:
         opencode_state = "skipped"
         print("OpenCode: skipped (--no-opencode).")
+    elif not _can_launch_opencode():
+        opencode_state = "skipped"
+        print("OpenCode: skipped (non-interactive terminal); run `opencode` manually.")
     else:
-        print("Launching OpenCode ...")
-        launch_opencode(origin=origin, cwd=cwd)
         opencode_state = "launched"
 
-    # 6. Summary ------------------------------------------------------------
+    # 6. Summary (before any launch, so captured output stays readable) ------
     print()
     print("FreeProxyAPI ready")
     print(f"  gateway   {origin}")
@@ -895,6 +912,13 @@ def _run(args: argparse.Namespace) -> UpResult:
     else:
         print(f"  providers {provider_count}")
     print(f"  opencode  {opencode_state}")
+
+    # 7. OpenCode launch ----------------------------------------------------
+    if opencode_state == "launched":
+        print()
+        print("Launching OpenCode ...")
+        launch_opencode(origin=origin, cwd=cwd)
+
     return UpResult(
         origin=origin,
         log_path=gateway_log,

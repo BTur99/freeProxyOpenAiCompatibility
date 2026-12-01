@@ -34,8 +34,9 @@ def clean_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(up, "_port_is_free", lambda host, port: True)
     # Keep the doctor offline by default; individual tests override it.
     monkeypatch.setattr(up, "run_checks", lambda **kwargs: [])
-    # Default to a non-interactive terminal for the CA prompt.
+    # Default to a non-interactive terminal for the CA prompt and OpenCode.
     monkeypatch.setattr(up, "_is_interactive", lambda: False)
+    monkeypatch.setattr(up, "_can_launch_opencode", lambda: False)
 
 
 @pytest.fixture
@@ -884,6 +885,7 @@ def test_no_opencode_does_not_launch(
     monkeypatch.chdir(tmp_path)
     _write_env(tmp_path)
     _serve(monkeypatch, _handler())
+    monkeypatch.setattr(up, "_can_launch_opencode", lambda: True)
     monkeypatch.setattr(
         up, "launch_opencode", lambda **kwargs: (_ for _ in ()).throw(AssertionError)
     )
@@ -897,6 +899,7 @@ def test_opencode_is_launched(
     monkeypatch.chdir(tmp_path)
     _write_env(tmp_path)
     _serve(monkeypatch, _handler())
+    monkeypatch.setattr(up, "_can_launch_opencode", lambda: True)
     launched: list[dict[str, object]] = []
     monkeypatch.setattr(up, "launch_opencode", lambda **kwargs: launched.append(kwargs))
 
@@ -904,6 +907,49 @@ def test_opencode_is_launched(
 
     assert code == 0
     assert launched == [{"origin": "http://127.0.0.1:8080", "cwd": tmp_path}]
+
+
+def test_opencode_skipped_in_non_interactive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler())
+    monkeypatch.setattr(up, "_can_launch_opencode", lambda: False)
+    monkeypatch.setattr(
+        up, "launch_opencode", lambda **kwargs: (_ for _ in ()).throw(AssertionError)
+    )
+
+    code = up.main([])
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "non-interactive" in output
+    assert "opencode" in output
+
+
+def test_summary_printed_before_opencode_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler())
+    monkeypatch.setattr(up, "_can_launch_opencode", lambda: True)
+    monkeypatch.setattr(up, "launch_opencode", lambda **kwargs: print("LAUNCH-MARKER"))
+
+    code = up.main([])
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "FreeProxyAPI ready" in output
+    assert "LAUNCH-MARKER" in output
+    assert output.index("FreeProxyAPI ready") < output.index("LAUNCH-MARKER")
 
 
 # ---------------------------------------------------------------------------
