@@ -282,7 +282,16 @@ uv run freeproxy-ca install                 # secrets/certs или катало�
 uv run freeproxy-ca install --dir secrets/certs --force
 uv run freeproxy-ca check                   # проверить существующий bundle
 uv run freeproxy-ca check --json
+uv run freeproxy-ca remove --dry-run        # показать, что будет удалено
+uv run freeproxy-ca remove --yes            # удалить bundle
+uv run freeproxy-ca remove --all --yes      # ещё root/sub в том же каталоге
 ```
+
+`remove` берёт `--path`, затем `GIGA_CA_BUNDLE` из `.env`, затем из
+окружения, иначе `secrets/certs/giga-ca-bundle.pem`. Без `--yes` она
+спрашивает `y/N`; каталоги, `.env`, token store и auth-файлы не удаляются,
+отсутствующие файлы отмечаются как `not found` с кодом `0`. `--all` удаляет
+только три известных CA-файла, не каталог.
 
 `install` скачивает оба сертификата, валидирует их через `ssl`, атомарно
 пишет `russian_trusted_root_ca.pem`, `russian_trusted_sub_ca.pem` и
