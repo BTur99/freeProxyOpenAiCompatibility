@@ -268,6 +268,8 @@ def test_dir_override_and_gigachat_default_parent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.chdir(tmp_path)
+    _clear_bundle_env(monkeypatch)
     _ok_client(monkeypatch)
     explicit = tmp_path / "explicit"
     assert main(["install", "--dir", str(explicit)]) == 0
@@ -291,6 +293,7 @@ def test_check_default_path_from_gigachat_bundle(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    monkeypatch.chdir(tmp_path)
     configured = tmp_path / "custom.pem"
     configured.write_bytes(ROOT_PEM)
     monkeypatch.setenv("GIGA_CA_BUNDLE", str(configured))
@@ -299,6 +302,152 @@ def test_check_default_path_from_gigachat_bundle(
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
     assert payload["path"] == str(configured)
+
+
+def _write_dotenv(tmp_path: Path, content: str) -> None:
+    (tmp_path / ".env").write_text(content, encoding="utf-8")
+
+
+def test_check_reads_relative_bundle_from_dotenv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _clear_bundle_env(monkeypatch)
+    bundle = tmp_path / "secrets" / "certs" / BUNDLE_NAME
+    bundle.parent.mkdir(parents=True)
+    bundle.write_bytes(ROOT_PEM)
+    _write_dotenv(tmp_path, f"GIGA_CA_BUNDLE={Path('secrets') / 'certs' / BUNDLE_NAME}\n")
+
+    assert main(["check", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["path"] == str(bundle)
+
+
+def test_check_dotenv_bundle_wins_over_process_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _clear_bundle_env(monkeypatch)
+    from_env = tmp_path / "from-env.pem"
+    from_env.write_bytes(ROOT_PEM)
+    monkeypatch.setenv("GIGA_CA_BUNDLE", str(from_env))
+    local = tmp_path / "local.pem"
+    local.write_bytes(ROOT_PEM)
+    _write_dotenv(tmp_path, f"GIGA_CA_BUNDLE={local.name}\n")
+
+    assert main(["check", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["path"] == str(local)
+
+
+def test_check_uses_process_env_when_dotenv_absent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _clear_bundle_env(monkeypatch)
+    configured = tmp_path / "env-only.pem"
+    configured.write_bytes(ROOT_PEM)
+    monkeypatch.setenv("GIGA_CA_BUNDLE", str(configured))
+
+    assert main(["check", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["path"] == str(configured)
+
+
+def test_check_falls_back_to_default_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _clear_bundle_env(monkeypatch)
+    bundle = tmp_path / "secrets" / "certs" / BUNDLE_NAME
+    bundle.parent.mkdir(parents=True)
+    bundle.write_bytes(ROOT_PEM)
+
+    assert main(["check", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["path"] == str(bundle)
+
+
+def test_install_uses_dotenv_parent_as_target_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _clear_bundle_env(monkeypatch)
+    _ok_client(monkeypatch)
+    _write_dotenv(tmp_path, f"GIGA_CA_BUNDLE={Path('certs') / BUNDLE_NAME}\n")
+
+    assert main(["install"]) == 0
+    captured = capsys.readouterr()
+
+    target = tmp_path / "certs"
+    for name in (ROOT_NAME, SUB_NAME, BUNDLE_NAME):
+        assert (target / name).is_file()
+    assert f"GIGA_CA_BUNDLE={(target / BUNDLE_NAME).resolve()}" in captured.out
+    assert not (tmp_path / "secrets").exists()
+
+
+def test_path_and_dir_override_dotenv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _clear_bundle_env(monkeypatch)
+    _ok_client(monkeypatch)
+    dotenv_bundle = tmp_path / "dotenv" / BUNDLE_NAME
+    dotenv_bundle.parent.mkdir()
+    dotenv_bundle.write_bytes(ROOT_PEM)
+    _write_dotenv(tmp_path, f"GIGA_CA_BUNDLE={Path('dotenv') / BUNDLE_NAME}\n")
+
+    explicit = tmp_path / "explicit.pem"
+    explicit.write_bytes(ROOT_PEM)
+    assert main(["check", "--path", str(explicit), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["path"] == str(explicit)
+
+    install_dir = tmp_path / "install-target"
+    assert main(["install", "--dir", str(install_dir)]) == 0
+    captured = capsys.readouterr()
+    assert (install_dir / BUNDLE_NAME).is_file()
+    assert f"GIGA_CA_BUNDLE={(install_dir / BUNDLE_NAME).resolve()}" in captured.out
+    assert not (tmp_path / "dotenv" / ROOT_NAME).exists()
+    assert dotenv_bundle.read_bytes() == ROOT_PEM
+
+
+def test_dotenv_unrelated_values_are_not_printed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _clear_bundle_env(monkeypatch)
+    _ok_client(monkeypatch)
+    sentinel = "giga-auth-key-sentinel-0123456789"
+    bundle = tmp_path / "certs" / BUNDLE_NAME
+    bundle.parent.mkdir()
+    bundle.write_bytes(ROOT_PEM)
+    _write_dotenv(
+        tmp_path,
+        f"GIGA_AUTH_KEY={sentinel}\n"
+        f"GIGA_CLIENT_SECRET={sentinel}\n"
+        f"GIGA_CA_BUNDLE={Path('certs') / BUNDLE_NAME}\n",
+    )
+
+    assert main(["check", "--json"]) == 0
+    check_out = capsys.readouterr()
+    assert sentinel not in check_out.out + check_out.err
+
+    assert main(["install", "--force"]) == 0
+    install_out = capsys.readouterr()
+    assert sentinel not in install_out.out + install_out.err
+    assert "BEGIN CERTIFICATE" not in install_out.out
 
 
 def test_usage_errors_exit_two(tmp_path: Path) -> None:

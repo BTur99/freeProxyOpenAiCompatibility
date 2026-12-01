@@ -322,6 +322,10 @@ uv run freeproxy-ca remove --all --yes      # ещё root/sub в том же к�
 отсутствующие файлы отмечаются как `not found` с кодом `0`. `--all` удаляет
 только три известных CA-файла, не каталог.
 
+`check` и `install` разрешают `GIGA_CA_BUNDLE` так же: сначала `.env` в
+текущем каталоге (относительный путь считается от него), затем окружение,
+иначе `secrets/certs`. Явные `--path`/`--dir` всегда важнее `.env`.
+
 `install` скачивает оба сертификата, валидирует их через `ssl`, атомарно
 пишет `russian_trusted_root_ca.pem`, `russian_trusted_sub_ca.pem` и
 `giga-ca-bundle.pem` с правами `600` и в конце печатает строку
