@@ -7,9 +7,12 @@ OpenAI-совместимым API. Браузерный вход и token store 
 сложность — российская цепочка TLS-сертификатов, которой нет в публичных trust
 store.
 
-> В этой ветке отдельных команд управления ещё нет (`freeproxy-up`,
-> `freeproxy-ca` появятся позже). Все шаги ниже выполняются вручную; когда
-> команды появятся, они заменят шаги 2 и 4.
+Команды управления уже доступны в `master`: `freeproxy-up` поднимает шлюз
+(создаёт `.env`, запускает `freeproxy-doctor`, при необходимости ставит CA
+Минцифры), а `freeproxy-ca` управляет bundle сертификатов. Шаги 2 и 4 ниже
+используют их; ручной путь сохранён как альтернатива. Общий порядок запуска —
+в [README.md](../README.md), браузерная авторизация остальных провайдеров —
+в [auth.md](auth.md) (GigaChat token store и браузерный вход не использует).
 
 ## 1. Получение доступа
 
@@ -40,35 +43,34 @@ GigaChat использует цепочку Russian Trusted (Минцифры),
 `unable to get local issuer certificate` или
 `self-signed certificate in certificate chain`.
 
-Скачайте **Root CA** и **Sub CA** с <https://gu-st.ru> и соберите один PEM
-(root первым, sub вторым):
+Поставьте и проверьте bundle одной командой (после `uv sync`, нужен доступ к
+<https://gu-st.ru>):
 
 ```bash
-mkdir -p secrets/certs
-curl -fsSL https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt \
-  -o secrets/certs/russian_trusted_root_ca.pem
-curl -fsSL https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.crt \
-  -o secrets/certs/russian_trusted_sub_ca.pem
-cat secrets/certs/russian_trusted_root_ca.pem \
-    secrets/certs/russian_trusted_sub_ca.pem > secrets/certs/giga-ca-bundle.pem
+uv run freeproxy-ca install
+uv run freeproxy-ca check
 ```
 
-Проверьте, что в bundle два сертификата:
+`install` скачивает оба сертификата, валидирует их через `ssl`, атомарно пишет
+`russian_trusted_root_ca.pem`, `russian_trusted_sub_ca.pem` и
+`giga-ca-bundle.pem` с правами `600` и в конце печатает
+`GIGA_CA_BUNDLE=<путь>`. Повторный запуск без `--force` существующие файлы не
+перезаписывает; с `--force` рядом остаётся бэкап `.bak-YYYYmmdd-HHMMSS`.
+`check --json` возвращает `{ok, path, size, error?}`.
 
-```bash
-openssl crl2pkcs7 -nocrl -certfile secrets/certs/giga-ca-bundle.pem \
-  | openssl pkcs7 -print_certs -noout
-```
+Ручная сборка возможна, но обычно не нужна: Root CA и Sub CA с
+<https://gu-st.ru> кладутся в один PEM (root первым, sub вторым).
 
 Зачем: `httpx` передаёт этот файл в TLS-слой как дополнительный trust store
 (`verify=<путь>`), и только после этого `api.giga.chat` и
 `ngw.devices.sberbank.ru` проходят проверку. Каталог `secrets/` исключён из
 git — bundle не попадёт в коммит.
 
-`freeproxy-ca install` и `freeproxy-ca check` читают `GIGA_CA_BUNDLE` из
-`.env` в текущем каталоге (относительный путь считается от него), затем из
-окружения, иначе используют `secrets/certs/giga-ca-bundle.pem`. Явные
-`--dir`/`--path` важнее `.env`; `remove` разрешает путь так же.
+Путь разрешается одинаково для `install`, `check` и `remove`: сначала
+`GIGA_CA_BUNDLE` из `.env` в текущем каталоге (относительный путь считается от
+него), затем из окружения, иначе `secrets/certs`. Явные `--dir`/`--path` важнее
+`.env`. Укажите напечатанный `install` путь в `.env` как `GIGA_CA_BUNDLE`
+(шаг 3); удаление bundle — `freeproxy-ca remove` (шаг 10).
 
 `GIGA_VERIFY_SSL=false` отключает проверку сертификата. Это **только для
 локальной отладки**: адаптер пишет предупреждение в лог, CA bundle в этом
@@ -76,8 +78,9 @@ git — bundle не попадёт в коммит.
 
 ## 3. `.env`
 
-Скопируйте `.env.example` в `.env` (если ещё не сделано), ограничьте права и
-заполните блок GigaChat:
+Команда `freeproxy-up` (шаг 4) создаёт `.env` сама, с правами `0600`; если вы
+её уже запустили, просто добавьте блок GigaChat ниже. При ручной настройке
+скопируйте пример и ограничьте права:
 
 ```bash
 cp -n .env.example .env
@@ -120,6 +123,21 @@ GIGA_TIMEOUT_SECONDS=120
 отправляются.
 
 ## 4. Запуск и проверка
+
+Одна команда делает всё: создаёт `.env`, прогоняет `freeproxy-doctor`, при
+необходимости ставит CA Минцифры и поднимает шлюз:
+
+```bash
+uv run freeproxy-up
+```
+
+Полезные режимы: `--dry-run` (только план), `--no-start` (настроить, но не
+запускать шлюз), `--yes` (без вопросов), `--force-env` (пересоздать `.env` с
+бэкапом), `--opencode` (запустить OpenCode). OpenCode по умолчанию **не**
+запускается, а в не-TTY терминале не стартует даже с `--opencode`. Остановка —
+`uv run freeproxy-down`, логи — `uv run freeproxy-logs`.
+
+Если нужен полный контроль, остаётся ручной путь:
 
 ```bash
 uv sync
