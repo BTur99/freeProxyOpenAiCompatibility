@@ -302,6 +302,28 @@ def _dotenv_bundle(directory: Path) -> str:
     return (values.get("GIGA_CA_BUNDLE") or "").strip()
 
 
+def _env_with_dotenv(
+    *,
+    env: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+) -> tuple[Path, dict[str, str]]:
+    """Return ``(base, merged env)`` with ``GIGA_CA_BUNDLE`` from ``base/.env``.
+
+    Only that one key is read from ``.env``. A relative value resolves against
+    ``base`` (the process CWD by default) and wins over the process environment,
+    unlike ``_load_env``.
+    """
+    base = (cwd if cwd is not None else Path.cwd()).expanduser()
+    values = dict(env if env is not None else os.environ)
+    configured = _dotenv_bundle(base)
+    if configured:
+        candidate = Path(configured).expanduser()
+        if not candidate.is_absolute():
+            candidate = base / candidate
+        values["GIGA_CA_BUNDLE"] = str(candidate)
+    return base, values
+
+
 def resolve_remove_path(
     *,
     path: str | Path | None = None,
@@ -311,15 +333,7 @@ def resolve_remove_path(
     """Pick the bundle to remove: --path, then .env, then process env, then default."""
     if path is not None:
         return resolve_bundle_path(path=path)
-    base = (cwd if cwd is not None else Path.cwd()).expanduser()
-    values = dict(env if env is not None else os.environ)
-    configured = _dotenv_bundle(base)
-    if configured:
-        candidate = Path(configured).expanduser()
-        if not candidate.is_absolute():
-            candidate = base / candidate
-        # .env wins over the process environment, unlike ``_load_env``.
-        values["GIGA_CA_BUNDLE"] = str(candidate)
+    base, values = _env_with_dotenv(env=env, cwd=cwd)
     return resolve_bundle_path(env=values, cwd=base)
 
 
@@ -490,7 +504,8 @@ def _positive_timeout(value: str) -> float:
 
 
 def _install_command(args: argparse.Namespace) -> int:
-    target_dir = resolve_install_dir(directory=args.dir)
+    _, values = _env_with_dotenv()
+    target_dir = resolve_install_dir(directory=args.dir, env=values)
     try:
         result = install(target_dir, force=args.force, timeout=args.timeout)
     except CAError as exc:
@@ -520,7 +535,8 @@ def _install_command(args: argparse.Namespace) -> int:
 
 
 def _check_command(args: argparse.Namespace) -> int:
-    path = resolve_bundle_path(path=args.path)
+    _, values = _env_with_dotenv()
+    path = resolve_bundle_path(path=args.path, env=values)
     result = check_bundle(path)
     if args.json:
         print(json.dumps(result.as_json(), ensure_ascii=False))
@@ -632,7 +648,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     check_parser = subparsers.add_parser("check", help="validate an existing CA bundle")
     check_parser.add_argument(
         "--path",
-        help="bundle path (default: GIGA_CA_BUNDLE, then secrets/certs/giga-ca-bundle.pem)",
+        help="bundle path (default: .env GIGA_CA_BUNDLE, then env, "
+        "then secrets/certs/giga-ca-bundle.pem)",
     )
     check_parser.add_argument("--json", action="store_true", help="machine-readable output")
 

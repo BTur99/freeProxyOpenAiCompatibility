@@ -65,6 +65,11 @@ openssl crl2pkcs7 -nocrl -certfile secrets/certs/giga-ca-bundle.pem \
 `ngw.devices.sberbank.ru` проходят проверку. Каталог `secrets/` исключён из
 git — bundle не попадёт в коммит.
 
+`freeproxy-ca install` и `freeproxy-ca check` читают `GIGA_CA_BUNDLE` из
+`.env` в текущем каталоге (относительный путь считается от него), затем из
+окружения, иначе используют `secrets/certs/giga-ca-bundle.pem`. Явные
+`--dir`/`--path` важнее `.env`; `remove` разрешает путь так же.
+
 `GIGA_VERIFY_SSL=false` отключает проверку сертификата. Это **только для
 локальной отладки**: адаптер пишет предупреждение в лог, CA bundle в этом
 режиме игнорируется.
