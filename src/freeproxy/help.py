@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import json
 import sys
@@ -172,18 +173,30 @@ def _load_parser(command: Command) -> argparse.ArgumentParser | None:
     return parser
 
 
+def _make_output_robust() -> None:
+    """Avoid UnicodeEncodeError on consoles that cannot encode Cyrillic."""
+
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        with contextlib.suppress(OSError, ValueError):
+            reconfigure(errors="replace")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    _make_output_robust()
     args = build_parser().parse_args(argv)
 
     if args.json:
         if args.command is None:
             payload = {"commands": [command.as_dict() for command in COMMANDS]}
-            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            print(json.dumps(payload, ensure_ascii=True, indent=2))
             return 0
         command = _resolve(args.command)
         if command is None:
             return _unknown(args.command)
-        print(json.dumps(command.as_dict(), ensure_ascii=False, indent=2))
+        print(json.dumps(command.as_dict(), ensure_ascii=True, indent=2))
         return 0
 
     if args.command is None:

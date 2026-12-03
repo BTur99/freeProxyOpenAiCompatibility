@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import argparse
+import importlib
 import json
+import os
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -9,7 +14,9 @@ import pytest
 from freeproxy import help as help_module
 from freeproxy.help import COMMANDS, COMMANDS_BY_NAME, Command
 
-PYPROJECT = Path(__file__).resolve().parent.parent / "pyproject.toml"
+ROOT = Path(__file__).resolve().parent.parent
+PYPROJECT = ROOT / "pyproject.toml"
+MODULE_COMMANDS = tuple(command for command in COMMANDS if command.module is not None)
 
 
 def _script_targets() -> dict[str, str]:
@@ -122,8 +129,39 @@ def test_import_failure_is_reported_without_traceback(
     assert "Traceback" not in captured.err
 
 
-@pytest.mark.parametrize("module_name", ["freeproxy.doctor", "freeproxy.up"])
-def test_parsers_are_publicly_constructible(module_name: str) -> None:
-    module = __import__(module_name, fromlist=["build_parser"])
-    parser = module.build_parser()
+def test_json_output_is_cp1252_safe() -> None:
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "cp1252"
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (str(ROOT / "src"), env.get("PYTHONPATH", "")) if part
+    )
+
+    completed = subprocess.run(
+        [sys.executable, "-m", "freeproxy.help", "--json"],
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+
+    assert completed.returncode == 0
+    stderr = completed.stderr.decode("utf-8", errors="replace")
+    assert "UnicodeEncodeError" not in stderr
+    assert "Traceback" not in stderr
+    # ensure_ascii keeps the payload printable in legacy code pages.
+    stdout = completed.stdout.decode("ascii")
+    payload = json.loads(stdout)
+    assert [entry["name"] for entry in payload["commands"]] == [
+        command.name for command in COMMANDS
+    ]
+    assert [entry["summary"] for entry in payload["commands"]] == [
+        command.summary for command in COMMANDS
+    ]
+
+
+@pytest.mark.parametrize("command", MODULE_COMMANDS, ids=lambda command: command.name)
+def test_parsers_are_publicly_constructible(command: Command) -> None:
+    assert command.module is not None
+    module = importlib.import_module(command.module)
+    parser = getattr(module, command.builder)()
+    assert isinstance(parser, argparse.ArgumentParser)
     assert parser.prog.startswith("freeproxy-")
